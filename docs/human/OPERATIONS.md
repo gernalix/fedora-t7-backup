@@ -62,33 +62,15 @@ sudo systemd-run --wait --pipe --collect --unit=t7-restic-stats \
   /usr/local/libexec/t7-restic-backup stats
 ```
 
-## Ripristinare un file o una directory
+## Ripristinare un file o la home
 
-Il target deve non esistere. Sostituire il path incluso con quello desiderato:
-
-```bash
-sudo systemd-run --wait --pipe --collect --unit=t7-restic-restore \
-  -p LoadCredential=restic-password:/run/bitwarden-fedora-t7/restic_password \
-  /usr/local/libexec/t7-restic-backup restore latest /var/tmp/t7-restore /home/daniele/Documents/file.txt
-sudo find /var/tmp/t7-restore -maxdepth 5 -ls
-```
-
-Verificare il contenuto, copiarlo nella destinazione con ownership corretta e
-poi rimuovere manualmente `/var/tmp/t7-restore`.
-
-## Ripristinare l'intera home
-
-Su un sistema funzionante, fermare applicazioni che scrivono nella home e
-ripristinare prima in una directory separata:
-
-```bash
-sudo systemd-run --wait --pipe --collect --unit=t7-restic-restore-home \
-  -p LoadCredential=restic-password:/run/bitwarden-fedora-t7/restic_password \
-  /usr/local/libexec/t7-restic-backup restore latest /var/tmp/t7-home-restore /home
-```
-
-Confrontare, quindi sincronizzare offline solo i dati desiderati. Non
-ripristinare direttamente sopra una home attiva.
+Seguire la procedura [Disaster recovery Fedora](#disaster-recovery-fedora) per
+aprire il T7 con i lock in funzione. Usare un target privato nuovo e
+`restic restore --verify --include` con il percorso desiderato. Per la home
+intera controllare prima dimensione e inode. Validare la copia prima di
+trasferirla, conservando ownership, permessi e contesti. Per un recupero su
+sistema funzionante effettuare il passaggio definitivo a scrittori fermi,
+dopo l'esercitazione.
 
 ## Disaster recovery Fedora
 
@@ -151,8 +133,9 @@ sqlite3 -readonly \
    layout disco. Reinstallare il sistema, i pacchetti e il bootloader sul
    disco sostitutivo. Recuperare home, dati applicativi e configurazioni in
    staging. Applicare selettivamente dati, permessi, UID/GID e contesti SELinux
-   sul nuovo sistema. Verificare offline i database e avviare i servizi uno
-   alla volta sul nuovo host, dopo aver controllato dipendenze e credenziali.
+   sul nuovo sistema. Verificare offline i database. Per i link assoluti
+   controllare il target senza dereferenziare verso l'host in uso. Avviare i
+   servizi uno alla volta sul nuovo host, dopo aver controllato dipendenze e credenziali.
 
 Il T7 conserva file e configurazioni. Il partizionamento, la chiave del disco
 interno, le sessioni legate all'hardware, le immagini dei container e i mount
@@ -231,3 +214,5 @@ sudo ./scripts/uninstall.sh
 
 Lo script preserva repository, password canonica, configurazione, stato e cache.
 La cancellazione di questi elementi è separata, manuale e distruttiva.
+
+Per i risultati misurati consultare il [rapporto del 2 dicembre 2026](https://github.com/gernalix/oracle-backup-service/blob/main/reports/disaster-recovery-20261202.md).
