@@ -221,3 +221,12 @@ Lo script preserva repository, password canonica, configurazione, stato e cache.
 La cancellazione di questi elementi è separata, manuale e distruttiva.
 
 Per i risultati misurati consultare il [rapporto del 2 dicembre 2026](https://github.com/gernalix/oracle-backup-service/blob/main/reports/disaster-recovery-20261202.md).
+
+## Procedura per agenti
+
+1. **Prepara.** Apri `AGENTS.md` e `project-capsule.yaml` nella radice; verifica con `git status --short --branch` e `git rev-parse HEAD` quale sorgente stai leggendo.
+2. **Esegui.** Risolvi l'identità T7 con `dim resolve T7 --json` e conferma mount e repository Restic come indicato sopra. Per un backup mancante verifica separatamente preparazione, risultato della copia e snapshot leggibile. Per un ripristino usa la destinazione isolata documentata e confronta manifest e checksum. Conserva ricevute separate per backup, ripristino e notifica.
+3. **Valida.** Per una modifica esegui `mv-workflow plan --base origin/<ramo-canonico>` e `mv-workflow check --mapped --base origin/<ramo-canonico>` da quel worktree. Sostituisci `<ramo-canonico>` con il ramo indicato dal progetto. Se il piano segnala un percorso senza verifica, esegui il controllo pertinente definito nella capsula e registra il motivo della scelta. Per una regressione generale usa `mv-workflow check --select test_full`.
+4. **Registra.** Registra SHA, comando, exit code e prova osservata. Usa `PASS_LOCAL` per i controlli riusciti su Fedora. Riporta a parte il riscontro operativo eventualmente richiesto e il punto esatto da cui riprendere in caso di blocco.
+
+Riferimenti locali: [`docs/ai/PROJECT.md`](../ai/PROJECT.md).
