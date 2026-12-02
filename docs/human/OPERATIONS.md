@@ -77,7 +77,8 @@ dopo l'esercitazione.
 1. Da un secondo computer recuperare questo runbook e la credenziale Restic
    tramite un accesso autorizzato a `FEDORA_T7_BACKUP_PASSWORD` in Bitwarden
    Secrets Manager. Decodificare il campo `PASSWORD_BASE64` in un file root
-   `0600` su tmpfs usando il runtime Bitwarden Fedora. In assenza di Internet,
+   `0600` su tmpfs usando il [runtime Bitwarden Fedora](https://github.com/gernalix/bitwarden-runtime/blob/main/docs/WORKFLOWS.md).
+   In assenza di Internet,
    serve una copia protetta della stessa credenziale già verificata fuori dal
    ThinkPad. Il cache cifrato locale richiede anche il suo materiale host.
 2. Avviare Fedora da supporto di recupero o su un nuovo disco. Installare
@@ -92,7 +93,10 @@ dopo l'esercitazione.
    ambigua o a un filesystem che richiede interventi. Sul ThinkPad funzionante
    acquisire i lock locali `/run/t7-restic-connect.lock` e
    `/run/lock/t7-restic-backup.lock`, in quest'ordine, prima di montare il disco
-   o aprire Restic.
+   o aprire Restic. In una shell root usare
+   `exec 8</run/t7-restic-connect.lock 9</run/lock/t7-restic-backup.lock`,
+   quindi `flock -n -E 75 8 && flock -n -E 75 9`. Proseguire solo con exit 0 e
+   tenere aperti i descrittori fino a smontaggio avvenuto.
 4. Su un host di recupero isolato montare la partizione verificata in
    `/mnt/T7_BACKUP` con `nosuid,nodev,noexec`. Il repository originale deve
    poter creare i normali lock Restic. Se il supporto può essere aperto soltanto
@@ -195,10 +199,11 @@ scaricabile, repository Flatpak, coredump, layer immagine Podman, filesystem
 virtuali, tmp, swap, T7 e repository stesso. Mount annidati non vengono seguiti.
 
 Il database SQLite attivo di Fedora System Monitor viene copiato online e
-verificato prima del backup; i file DB/WAL/SHM live sono esclusi. Non sono stati
-rilevati PostgreSQL, MariaDB/MySQL, Datasette, Uptime Kuma locale, container o
-volumi. Un backup Restic è filesystem-level: recupera dati e configurazioni, ma
-non è un'immagine raw identica del disco.
+verificato prima del backup. I file DB/WAL/SHM live sono esclusi. Per gli
+altri archivi applicativi verificare le copie SQLite o i dump del progetto
+proprietario. Il manifest enumera container e volumi Podman root e utente.
+Confrontare i dati effettivamente presenti nello snapshot con la procedura
+di reinstallazione di immagini, container e servizi.
 
 ## T7 scollegato, visibilità e rimozione
 
