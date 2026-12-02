@@ -92,17 +92,74 @@ ripristinare direttamente sopra una home attiva.
 
 ## Disaster recovery Fedora
 
-1. Installare Fedora e Restic; non formattare il T7.
-2. Montare l'ext4 UUID atteso in `/mnt/T7_BACKUP` e verificare modello/seriale.
-3. Recuperare il file password canonico o la copia di sicurezza verificata e
-   impostarlo `0600`; non rigenerare o sostituire la password.
-4. Usare `RESTIC_PASSWORD_FILE` con un file `0600` in tmpfs e `restic -r
-   /mnt/T7_BACKUP/restic-fedora snapshots`.
-5. Ripristinare prima `/var/lib/t7-restic-backup/manifest` e usare elenchi RPM,
-   Flatpak, mount, boot, SELinux e systemd per ricostruire Fedora.
-6. Ripristinare `/etc`, dati applicativi, home e gli altri path in staging;
-   applicare ownership e SELinux con attenzione; reinstallare bootloader e
-   pacchetti secondo il nuovo sistema.
+1. Da un secondo computer recuperare questo runbook e la credenziale Restic
+   tramite un accesso autorizzato a `FEDORA_T7_BACKUP_PASSWORD` in Bitwarden
+   Secrets Manager. Decodificare il campo `PASSWORD_BASE64` in un file root
+   `0600` su tmpfs usando il runtime Bitwarden Fedora. In assenza di Internet,
+   serve una copia protetta della stessa credenziale già verificata fuori dal
+   ThinkPad. Il cache cifrato locale richiede anche il suo materiale host.
+2. Avviare Fedora da supporto di recupero o su un nuovo disco. Installare
+   Restic, SQLite e gli strumenti ext4. Rimandare l'installazione delle regole
+   udev e del job T7 fino alla fine del recupero. Non formattare il T7.
+3. Identificare il dispositivo con `dim resolve T7 --json` se disponibile.
+   Verificare sempre sul kernel corrente modello Samsung PSSD T7 Shield, bus
+   USB, seriale corrispondente alla copia del runbook/alla [regola udev](../../udev/90-t7-name.rules),
+   partizione ext4, etichetta e UUID. Usare il percorso persistente
+   `/dev/disk/by-id/` della partizione; un nome temporaneo di un inventario può
+   essere obsoleto dopo una riconnessione USB. Fermarsi davanti a un'identità
+   ambigua o a un filesystem che richiede interventi. Sul ThinkPad funzionante
+   acquisire i lock locali `/run/t7-restic-connect.lock` e
+   `/run/lock/t7-restic-backup.lock`, in quest'ordine, prima di montare il disco
+   o aprire Restic.
+4. Su un host di recupero isolato montare la partizione verificata in
+   `/mnt/T7_BACKUP` con `nosuid,nodev,noexec`. Il repository originale deve
+   poter creare i normali lock Restic. Se il supporto può essere aperto soltanto
+   in sola lettura, preparare una copia cifrata del repository su un altro
+   filesystem privato con spazio sufficiente e verificare la copia con i suoi
+   lock. Controllare spazio e inode anche sulla destinazione del restore.
+5. Come root eseguire i comandi seguenti. Usare una directory su disco
+   cifrato, scegliendo uno snapshot preciso dopo averne controllato data e
+   contenuto. I comandi chiamano Restic direttamente e rispettano i suoi lock.
+   Per una cancellazione selezionare il percorso esatto; per una corruzione
+   confrontare più date precedenti alla prima evidenza del problema.
+
+```bash
+umask 077
+export RESTIC_REPOSITORY=/mnt/T7_BACKUP/restic-fedora
+export RESTIC_PASSWORD_FILE=/run/bitwarden-fedora-t7/restic_password
+restic snapshots
+# Impostare SNAP all'ID scelto prima di proseguire.
+test -n "${SNAP:?Impostare SNAP}"
+staging=$(mktemp -d /var/tmp/t7-recovery.XXXXXXXX)
+restic ls "$SNAP" /var/lib/t7-restic-backup/manifest --recursive
+restic restore "$SNAP" --target "$staging" --verify \
+  --include /var/lib/t7-restic-backup/manifest
+sqlite3 -readonly \
+  "$staging/var/lib/t7-restic-backup/manifest/databases/fedora-system-monitor.sqlite3" \
+  'PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT COUNT(*) FROM periodic_metrics;'
+```
+
+6. Per un file o una directory usare un nuovo staging e `--include` con il
+   percorso scelto. Prima di un ripristino esteso, dimensionare la destinazione
+   con `restic stats "$SNAP" --mode restore-size` e controllare il numero di file.
+   Per un controllo dei metadati usare `restic check`; aggiungere
+   `--read-data-subset=2G` per un campione di pack o `--read-data` per leggere
+   tutti i pack, dopo aver pianificato l'I/O. Un esito del campione copre la
+   quantità dichiarata dal comando. Se un lock è occupato, interrompere la
+   prova e verificare l'operazione proprietaria.
+7. Dal manifest recuperare elenchi RPM e Flatpak, mount, SELinux, systemd e
+   layout disco. Reinstallare il sistema, i pacchetti e il bootloader sul
+   disco sostitutivo. Recuperare home, dati applicativi e configurazioni in
+   staging. Applicare selettivamente dati, permessi, UID/GID e contesti SELinux
+   sul nuovo sistema. Verificare offline i database e avviare i servizi uno
+   alla volta sul nuovo host, dopo aver controllato dipendenze e credenziali.
+
+Il T7 conserva file e configurazioni. Il partizionamento, la chiave del disco
+interno, le sessioni legate all'hardware, le immagini dei container e i mount
+esterni richiedono le rispettive procedure di recupero. In caso di perdita del
+solo T7 preservare il disco interno e verificare eventuali altre copie prima
+di configurare un nuovo supporto. Per il recupero dei dati su Oracle consultare
+il runbook del servizio Oracle, perché ha destinazioni e credenziali distinte.
 
 ## Custodia Bitwarden e recupero offline
 
