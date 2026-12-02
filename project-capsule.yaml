@@ -215,7 +215,7 @@ references:
   megavault: /home/daniele/MegaVault/megavault.sqlite
   c2: Historical-only reference; no lifecycle writes or dispatch.
 freshness:
-  reviewed_commit: 2e40cc507ad365d1e2948257a4d3d62718f68095
+  reviewed_commit: 8ac3403c3f78e22b3f69697271f8afa670a1316c
   watch_paths:
   - scripts
   - systemd
