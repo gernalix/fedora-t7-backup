@@ -145,6 +145,17 @@ run_restic_json() {
     return "$code"
 }
 
+capture_git_repositories() {
+    local manifest_dir=$1
+    # Active worktrees can disappear between reading a directory and visiting its entries.
+    if ! find /home/daniele/MegaVault /home/daniele/projects \
+        -xdev -maxdepth 6 -ignore_readdir_race -type d -name .git -printf '%h\n' \
+        2>"$manifest_dir/git-repositories-warnings.txt" |
+        sort -u >"$manifest_dir/git-repositories.txt"; then
+        die 70 "Git repository inventory failed; see $manifest_dir/git-repositories-warnings.txt"
+    fi
+}
+
 capture_manifest() {
     local next=$STATE_DIR/manifest.next
     local current=$STATE_DIR/manifest
@@ -174,7 +185,7 @@ capture_manifest() {
     podman volume ls >"$next/podman-root-volumes.txt" 2>&1 || true
     runuser -u daniele -- podman ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}}' >"$next/podman-user-containers.txt" 2>&1 || true
     runuser -u daniele -- podman volume ls >"$next/podman-user-volumes.txt" 2>&1 || true
-    find /home/daniele/MegaVault /home/daniele/projects -xdev -maxdepth 6 -type d -name .git -printf '%h\n' 2>/dev/null | sort -u >"$next/git-repositories.txt"
+    capture_git_repositories "$next"
 
     if [[ -f $db ]]; then
         # VACUUM INTO keeps a consistent WAL snapshot despite concurrent writes;

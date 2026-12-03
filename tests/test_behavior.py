@@ -29,6 +29,52 @@ class MountFieldTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), expected)
 
 
+class GitInventoryTests(unittest.TestCase):
+    def invoke_inventory(self, directory, scan_exit):
+        script = (ROOT / "scripts" / "t7-restic-backup").read_text()
+        definitions = script.split("\nrequire_root\nACTION=", 1)[0]
+        self.assertNotIn('case "$ACTION"', definitions)
+        fixture = r'''
+find() {
+    local arg tolerate_removed=false
+    for arg in "$@"; do
+        [[ $arg != -ignore_readdir_race ]] || tolerate_removed=true
+    done
+    [[ $tolerate_removed == true ]] || return 99
+    printf '/fixture/repo-b\n/fixture/repo-a\n/fixture/repo-b\n'
+    if (( SCAN_EXIT != 0 )); then
+        printf 'find: synthetic I/O error\n' >&2
+        return "$SCAN_EXIT"
+    fi
+}
+capture_git_repositories "$TEST_MANIFEST"
+printf 'FINISHED\n'
+'''
+        return subprocess.run(
+            ["bash"], input=definitions + "\n" + fixture, text=True, capture_output=True,
+            env={**os.environ, "TEST_MANIFEST": directory, "SCAN_EXIT": str(scan_exit)},
+            timeout=10,
+        )
+
+    def test_inventory_handles_disappearing_entries_and_sorts_unique_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.invoke_inventory(directory, 0)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = Path(directory)
+            self.assertEqual((manifest / "git-repositories.txt").read_text(),
+                             "/fixture/repo-a\n/fixture/repo-b\n")
+            self.assertEqual((manifest / "git-repositories-warnings.txt").read_text(), "")
+
+    def test_inventory_failure_stops_manifest_and_keeps_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.invoke_inventory(directory, 1)
+            self.assertEqual(result.returncode, 70, result.stdout + result.stderr)
+            self.assertNotIn("FINISHED", result.stdout)
+            self.assertIn("Git repository inventory failed", result.stdout)
+            warnings = Path(directory) / "git-repositories-warnings.txt"
+            self.assertEqual(warnings.read_text(), "find: synthetic I/O error\n")
+
+
 class NotifyBehaviorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
