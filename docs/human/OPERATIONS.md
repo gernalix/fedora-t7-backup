@@ -25,13 +25,18 @@ le manutenzioni dovute, `sync`, smonta e invia Telegram. Scollegare solo dopo la
 notifica di successo. Se fallisce, leggere la notifica: `Può essere scollegato:
 no` significa che il mount non è stato chiuso.
 
+Per leggere esito e stato, senza avviare il backup:
+
 ```bash
 systemctl status t7-restic-backup.service t7-restic-reminder.timer
-sudo systemctl start t7-restic-backup.service
 sudo journalctl -u t7-restic-backup.service -n 200
 findmnt /mnt/T7_BACKUP
 lsblk -o NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS
 ```
+
+Solo per un backup manuale esplicitamente autorizzato:
+`sudo systemctl start t7-restic-backup.service`. Il job può anche applicare
+retention e manutenzione; non usarlo per leggere uno stato.
 
 Ogni collegamento crea un backup. `forget` applica 7 giornalieri, 5 settimanali,
 12 mensili e 3 annuali. State esplicito `0600` limita check 5% e prune a una
@@ -204,6 +209,23 @@ altri archivi applicativi verificare le copie SQLite o i dump del progetto
 proprietario. Il manifest enumera container e volumi Podman root e utente.
 Confrontare i dati effettivamente presenti nello snapshot con la procedura
 di reinstallazione di immagini, container e servizi.
+
+## Seconda copia di un export grande nella home
+
+Lo snapshot T7 include la home interna ma non seleziona `/mnt/Seagate6TB`.
+Prima di acquisire un export a più parti, verifica spazio reale, destinazione
+privata sul filesystem della home e assenza di esclusioni nella configurazione
+installata. Per Google Foto usa il download via link email invece di scrivere
+il pacchetto in Drive. Registra l'elenco della nuova esportazione e la scadenza,
+verifica il CRC di ogni ZIP e conserva un manifest locale SHA-256. Non estrarre
+tutto durante la preparazione: serve spazio anche per il normale uso di Fedora.
+
+Se il T7 è sano e ha capacità, usa il backup ordinario, senza nuovi timer.
+Verifica nella stessa istantanea tutte le parti e il manifest. Verifica
+leggibilità e hash delle parti in una destinazione privata separata prima
+di considerarla una seconda copia completa. Un singolo file ripristinato
+prova il percorso, non l'intero export. Non eliminare l'originale cloud
+in base a un job verde o una cartella montata.
 
 ## T7 scollegato, visibilità e rimozione
 

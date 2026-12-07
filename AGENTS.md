@@ -1,5 +1,9 @@
 # Fedora T7 Backup
 
+Read this file and [the startup index](docs/START_HERE.md) in full; open only
+the complete sections that apply. Use [the capsule](project-capsule.yaml) for
+source verification.
+
 ## Purpose and boundaries
 This repository provides encrypted, deduplicated Restic backups of configured Fedora paths to a validated external backup filesystem. It is a file-level recovery system, not a block-level disk clone. MegaVault owns project identity and runtime inventory; C2/C3 are frozen historical references; use the existing repository single writer for source integration. The backup medium and notification transport are external dependencies.
 
