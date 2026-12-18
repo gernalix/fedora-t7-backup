@@ -47,11 +47,34 @@ class DashboardTests(unittest.TestCase):
         self.assertIsNone(progress("Errore del servizio", 100, [10], None)[0])
 
     def state(self, messages, state="activating", mounts=""):
-        info = f"ActiveState={state}\nResult=success\n"
+        info = f"ActiveState={state}\nResult=success\nInvocationID={'a' * 32}\n"
         with patch.dict(GLOBALS, command=lambda *a: info,
                         events=lambda *a: enumerate(messages, 1)), \
                 patch.object(Path, "read_text", return_value=mounts):
             return DASH["snapshot"]()[2]
+
+    def test_completion_survives_verbose_retention_in_this_invocation(self):
+        invocation = "b" * 32
+        info = "ActiveState=inactive\nResult=success\nInvocationID=" + invocation
+        messages = ["job=a phase=start ok", "backup=success", "read all filtered data",
+                    "no errors were found"] + ["retention output"] * 500 + [
+                        "unmount=success", "notification=success"]
+        def command(program, *args):
+            if program == "/usr/bin/systemctl":
+                return info
+            self.assertEqual(program, "/usr/bin/journalctl")
+            self.assertIn("_SYSTEMD_INVOCATION_ID=" + invocation, args)
+            self.assertNotIn("-n", args)
+            return "\n".join(json.dumps({"__REALTIME_TIMESTAMP": i * 1000000, "MESSAGE": msg})
+                             for i, msg in enumerate(messages, 1))
+        with patch.dict(GLOBALS, command=command), patch.object(Path, "read_text", return_value=""):
+            lines, _ = DASH["draw"]([], None, False, 70)
+            self.assertIn("Completato", lines[2])
+            self.assertIn("100%", lines[3])
+            self.assertIn("Durata 00:08:25", lines[6])
+            self.assertIn("puoi scollegare", lines[-2])
+            info = "ActiveState=inactive\nResult=success\nInvocationID="
+            self.assertNotEqual(DASH["snapshot"]()[2], "Completato")
 
     def test_new_start_clears_previous_result(self):
         messages = ["job=a phase=start ok", "backup=success", "unmount=success",

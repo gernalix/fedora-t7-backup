@@ -23,9 +23,9 @@ def command(*args):
                                    text=True, errors="replace")
 
 
-def events(count, boot=False):
-    data = command("/usr/bin/journalctl", "--no-pager", "-u", UNIT, "-n", str(count),
-                   "-o", "json", "--output-fields=MESSAGE", *(["-b"] if boot else []))
+def events(*selectors):
+    data = command("/usr/bin/journalctl", "--no-pager", "-u", UNIT,
+                   "-o", "json", "--output-fields=MESSAGE", *selectors)
     for line in data.splitlines():
         obj = json.loads(line)
         if isinstance(obj.get("MESSAGE"), str):
@@ -34,7 +34,7 @@ def events(count, boot=False):
 
 def history():
     durations = []
-    for _, msg in events(300):
+    for _, msg in events("-n", "300"):
         match = re.search(r"\bduration_seconds=([0-9.]+) bytes_processed=", msg)
         if match and float(match[1]) > 0:
             durations.append(float(match[1]))
@@ -42,13 +42,20 @@ def history():
 
 
 def snapshot():
-    info = command("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "-p", "Result")
+    info = command("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState",
+                   "-p", "Result", "-p", "InvocationID")
     props = dict(line.split("=", 1) for line in info.splitlines())
     start = phase_since = None
     phase = "In attesa"
     failed = False
     verified = closed = notified = saved = False
-    for stamp, msg in events(120, True):
+    # Retention can print hundreds of lines. Read this run, never a fixed tail
+    # or the previous successful run when systemd has no invocation to report.
+    invocation = props.get("InvocationID", "")
+    rows = ()
+    if re.fullmatch(r"[a-f0-9]{32}", invocation):
+        rows = events("-b", "_SYSTEMD_INVOCATION_ID=" + invocation)
+    for stamp, msg in rows:
         if " phase=start " in msg:
             start, phase_since, failed = stamp, None, False
             verified = closed = notified = saved = False
@@ -74,14 +81,14 @@ def snapshot():
         if "result=failed" in msg or "notification_attempt=error" in msg:
             failed = True
         if "notification=success" in msg:
-            notified = True
+            notified, phase_since = True, stamp
     state = props["ActiveState"]
     if failed or state == "failed" or props["Result"] != "success":
         phase = "Errore del servizio"
     elif state == "inactive":
         mounted = any(row.split()[4] == MOUNT for row in
                       Path("/proc/self/mountinfo").read_text().splitlines())
-        phase = "Completato" if saved and closed and notified and not mounted else "Servizio inattivo"
+        phase = "Completato" if saved and closed and notified and not mounted else "Servizio fermo · esito non confermato"
     elif closed and notified:
         phase = "Chiusura del servizio"
     return start, phase_since, phase, verified and not closed
@@ -242,6 +249,9 @@ def draw(durations, prev, sudo, width, sample=None):
         timing = "  Avvio " + time.strftime("%H:%M:%S", time.localtime(start))
         if phase == "Copia Restic":
             timing += "     Tempo di copia " + clock(elapsed)
+        elif phase == "Completato":
+            timing += "     Fine " + time.strftime("%H:%M:%S", time.localtime(phase_since))
+            timing += "     Durata " + clock(phase_since - start)
         elif phase == FULL:
             timing += "     Tempo di verifica dati " + clock(elapsed)
         lines.append(timing)
@@ -254,7 +264,7 @@ def draw(durations, prev, sudo, width, sample=None):
         if prev and cur[0] > prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]:
             read, write = [(cur[i]-prev[i])/(cur[0]-prev[0])/1e6 for i in (1, 2)]
             lines.append(f"  Scrittura      {write:7.1f} MB/s   Lettura {read:6.1f} MB/s")
-    lines += ["", "  " + ("Notifica inviata · disco smontato" if phase == "Completato"
+    lines += ["", "  " + ("Notifica inviata · puoi scollegare il T7" if phase == "Completato"
                         else "Attendi la notifica di successo prima di scollegare."),
               "  Aggiornamento 2 s    ·    Ctrl+C chiude solo questa vista"]
     return lines, cur
