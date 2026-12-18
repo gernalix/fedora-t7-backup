@@ -14,6 +14,7 @@ import time
 
 UNIT = "t7-restic-backup.service"
 MOUNT = "/mnt/T7_BACKUP"
+FULL = "Verifica completa del T7 · copia terminata"
 GROUP = Path("/sys/fs/cgroup/system.slice") / UNIT
 
 
@@ -43,13 +44,13 @@ def history():
 def snapshot():
     info = command("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "-p", "Result")
     props = dict(line.split("=", 1) for line in info.splitlines())
-    start = copy = None
+    start = phase_since = None
     phase = "In attesa"
     failed = False
     verified = closed = notified = saved = False
     for stamp, msg in events(120, True):
         if " phase=start " in msg:
-            start, copy, failed = stamp, None, False
+            start, phase_since, failed = stamp, None, False
             verified = closed = notified = saved = False
             phase = "Controllo disco"
         if not start:
@@ -57,11 +58,15 @@ def snapshot():
         if "repository=verified" in msg:
             verified, phase = True, "Preparazione dati e database"
         if " backup_start " in msg:
-            copy, phase = stamp, "Copia Restic"
+            phase_since, phase = stamp, "Copia Restic"
         if " duration_seconds=" in msg and " bytes_processed=" in msg:
             saved, phase = True, "Gestione delle copie precedenti"
         if "backup=success" in msg:
             saved, phase = True, "Verifiche e manutenzione"
+        if saved and msg.strip() == "read all filtered data":
+            phase_since, phase = stamp, FULL
+        if phase == FULL and (msg.strip() == "no errors were found" or "check_full_success=yes" in msg):
+            phase = "Verifiche e manutenzione"
         if "maintenance_check=" in msg:
             phase = "Sincronizzazione"
         if "unmount=success" in msg:
@@ -79,7 +84,7 @@ def snapshot():
         phase = "Completato" if saved and closed and notified and not mounted else "Servizio inattivo"
     elif closed and notified:
         phase = "Chiusura del servizio"
-    return start, copy, phase, verified and not closed
+    return start, phase_since, phase, verified and not closed
 
 
 def counters():
@@ -171,13 +176,45 @@ def forecast(now, elapsed, durations, status):
     return f"Residuo ≈ {clock(remaining)}   Fine copia ≈ {end}   ({source})"
 
 
-def draw(durations, prev, sudo, width):
-    start, copy, phase, mounted = snapshot()
+def full_check(now, elapsed, cur, anchor):
+    # This is service I/O, not a byte counter reported by Restic. Filesystem
+    # overhead, cached data and earlier reads make both figures approximate.
+    unknown = None, "Copia al 100% · verifica in corso", "Tempo residuo in calcolo"
+    if not cur:
+        return unknown
+    try:
+        fs = os.statvfs(MOUNT)
+        if os.stat(MOUNT).st_dev != os.stat("/dev/disk/by-label/T7_BACKUP").st_rdev:
+            return unknown
+    except OSError:
+        return unknown
+    used = (fs.f_blocks - fs.f_bfree) * fs.f_frsize
+    stamp, read, _ = cur
+    if used <= 0 or read >= used:
+        return unknown
+    pct = min(99.9, 100 * read / used)
+    note = f"Stima · {read/1e9:.1f} GB letti dal servizio / {used/1e9:.1f} GB occupati"
+    seconds, delta = elapsed, read
+    if anchor and stamp - anchor[0] >= 10:
+        seconds, delta = stamp - anchor[0], read - anchor[1]
+    elif elapsed < 180:
+        return pct, note, unknown[2]
+    if delta <= 0:
+        return pct, note, unknown[2]
+    remaining = max(1, round((used - read) * seconds / delta))
+    if remaining > 7 * 86400:
+        return pct, note, unknown[2]
+    end = time.strftime("%H:%M:%S", time.localtime(now + remaining))
+    return pct, note, f"Residuo ≈ {clock(remaining)}   Fine verifica ≈ {end}"
+
+
+def draw(durations, prev, sudo, width, sample=None):
+    start, phase_since, phase, mounted = snapshot()
     now = time.time()
     status = cur = None
     if phase == "Copia Restic" and mounted:
         try:
-            status = restic_status(copy, sudo)
+            status = restic_status(phase_since, sudo)
         except (OSError, subprocess.SubprocessError):
             if sudo:
                 raise PermissionError from None
@@ -186,8 +223,14 @@ def draw(durations, prev, sudo, width):
             cur = counters()
         except (OSError, ValueError, StopIteration, KeyError):
             pass
-    pct, note = progress(phase, now - (copy or now), durations, status)
-    label = "—" if pct is None else f"{pct:.1f}%" if status else f"{pct}%"
+    elapsed = now - (phase_since or now)
+    if phase == FULL:
+        if sample is not None and cur and sample.get("since") != phase_since:
+            sample.update(since=phase_since, anchor=cur)
+        pct, note, check_eta = full_check(now, elapsed, cur, (sample or {}).get("anchor"))
+    else:
+        pct, note = progress(phase, elapsed, durations, status)
+    label = "—" if pct is None else f"{pct:.1f}%" if status or phase == FULL else f"{pct}%"
     if pct is not None and not status and pct < 100:
         label = "≈ " + label
     n = max(6, min(52, width-15))
@@ -198,10 +241,14 @@ def draw(durations, prev, sudo, width):
     if start:
         timing = "  Avvio " + time.strftime("%H:%M:%S", time.localtime(start))
         if phase == "Copia Restic":
-            timing += "     Tempo di copia " + clock(now-copy)
+            timing += "     Tempo di copia " + clock(elapsed)
+        elif phase == FULL:
+            timing += "     Tempo di verifica dati " + clock(elapsed)
         lines.append(timing)
         if phase == "Copia Restic":
-            lines.append("  " + forecast(now, now-copy, durations, status))
+            lines.append("  " + forecast(now, elapsed, durations, status))
+        elif phase == FULL:
+            lines.append("  " + check_eta)
     if cur:
         lines.append(f"  Scritti sul T7   {cur[2]/1e9:7.2f} GB   ·   I/O del servizio")
         if prev and cur[0] > prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]:
@@ -220,6 +267,7 @@ def main():
     args = parser.parse_args()
     once = args.once or not sys.stdout.isatty()
     prev, durations = None, None
+    sample = {}
     try:
         if not once:
             print("\033[?1049h\033[?25l", end="")
@@ -228,7 +276,7 @@ def main():
             try:
                 if durations is None:
                     durations = history()
-                lines, prev = draw(durations, prev, args.sudo, width)
+                lines, prev = draw(durations, prev, args.sudo, width, sample)
             except PermissionError:
                 if args.sudo:
                     args.sudo = False  # Never retry denied sudo automatically.

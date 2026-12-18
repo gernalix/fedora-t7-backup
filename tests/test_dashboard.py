@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import runpy
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 DASH = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/t7-dashboard"))
@@ -64,6 +65,34 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.state(messages, "failed"), "Errore del servizio")
         self.assertEqual(self.state(messages + ["result=failed"]), "Errore del servizio")
         self.assertIn("manutenzione", self.state(messages + ["backup=success"]))
+
+    def test_full_check_is_separate_from_copy_and_subset(self):
+        messages = ["job=a phase=start ok", "repository=verified", "INFO backup_start ok",
+                    "backup=success", "read 5.0% of filtered packfiles"]
+        self.assertNotEqual(self.state(messages), DASH["FULL"])
+        messages[-1] = "read all filtered data"
+        self.assertEqual(self.state(messages), DASH["FULL"])
+        self.assertNotEqual(self.state(messages + ["no errors were found"]), DASH["FULL"])
+        self.assertEqual(self.state(messages, "failed"), "Errore del servizio")
+        self.assertEqual(self.state(messages + ["job=b phase=start ok"]), "Controllo disco")
+
+    def test_full_check_rate_and_mount_guards(self):
+        check = DASH["full_check"]
+        fs = SimpleNamespace(f_blocks=1500, f_bfree=500, f_frsize=1)
+        device = SimpleNamespace(st_dev=7, st_rdev=7)
+        with patch("os.statvfs", return_value=fs), patch("os.stat", return_value=device):
+            cur = (40, 250, 0)
+            pct, note, eta = check(500, 60, cur, (30, 200, 0))
+            self.assertEqual(pct, 25)
+            self.assertIn("Stima", note)
+            self.assertIn("00:02:30", eta)
+            self.assertIn("Fine verifica", eta)
+            self.assertNotIn("Fine verifica", check(500, 60, cur, cur)[2])
+            self.assertNotIn("Fine verifica", check(500, 60, cur, (10, 250, 0))[2])
+            self.assertIsNone(check(500, 60, (40, 1000, 0), None)[0])
+            device.st_rdev = 8
+            self.assertIsNone(check(500, 60, cur, None)[0])
+        self.assertIsNone(check(500, 60, None, None)[0])
 
     def test_display_units_and_estimated_marker(self):
         with patch.dict(GLOBALS, snapshot=lambda: (1, 2, "Copia Restic", True),
