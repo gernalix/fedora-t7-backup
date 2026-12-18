@@ -1,0 +1,87 @@
+"""Offline dashboard tests. No host status queries or backup repository access."""
+import json
+from pathlib import Path
+import runpy
+import unittest
+from unittest.mock import patch
+
+DASH = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/t7-dashboard"))
+GLOBALS = DASH["draw"].__globals__
+
+
+class DashboardTests(unittest.TestCase):
+    def test_partial_json_and_private_paths(self):
+        record = {"message_type": "status", "bytes_done": 20, "total_bytes": 80,
+                  "current_files": ["/private"]}
+        data = 'broken\n' + json.dumps(record) + '\n{"message_type":'
+        status = DASH["latest_status"](data)
+        self.assertEqual(status, (20, 80))
+        pct, info = DASH["progress"]("Copia Restic", 99, [100], status)
+        self.assertEqual(pct, 25)
+        self.assertNotIn("/private", info)
+        for total in (0, 10, None):
+            self.assertIsNone(DASH["latest_status"](json.dumps(dict(record, total_bytes=total))))
+
+    def test_no_false_completion(self):
+        progress = DASH["progress"]
+        self.assertEqual(progress("Copia Restic", 60, [150, 100, 120], None)[0], 50)
+        self.assertIsNone(progress("Copia Restic", 151, [150, 100, 120], None)[0])
+        self.assertIsNone(progress("Copia Restic", 50, [], None)[0])
+        self.assertLess(progress("Copia Restic", 1, [], (10, 10))[0], 100)
+        self.assertIsNone(progress("Errore del servizio", 100, [10], None)[0])
+
+    def state(self, messages, state="activating", mounts=""):
+        info = f"ActiveState={state}\nResult=success\n"
+        with patch.dict(GLOBALS, command=lambda *a: info,
+                        events=lambda *a: enumerate(messages, 1)), \
+                patch.object(Path, "read_text", return_value=mounts):
+            return DASH["snapshot"]()[2]
+
+    def test_new_start_clears_previous_result(self):
+        messages = ["job=a phase=start ok", "backup=success", "unmount=success",
+                    "notification=success"]
+        self.assertEqual(self.state(messages, "inactive"), "Completato")
+        self.assertNotEqual(self.state(messages, "inactive", "1 2 3 / /mnt/T7_BACKUP rw"),
+                            "Completato")
+        self.assertNotEqual(self.state(messages[:-1], "inactive"), "Completato")
+        messages.extend(["job=b phase=start ok", "repository=verified", "INFO backup_start ok"])
+        self.assertEqual(self.state(messages), "Copia Restic")
+        self.assertEqual(self.state(messages, "failed"), "Errore del servizio")
+        self.assertEqual(self.state(messages + ["result=failed"]), "Errore del servizio")
+        self.assertIn("manutenzione", self.state(messages + ["backup=success"]))
+
+    def test_display_units_and_estimated_marker(self):
+        with patch.dict(GLOBALS, snapshot=lambda: (1, 2, "Copia Restic", True),
+                        restic_status=lambda *a: None, counters=lambda: (5, 0, 2_000_000_000)), \
+                patch("time.time", return_value=62):
+            lines, _ = DASH["draw"]([120], (3, 0, 1_980_000_000), False, 68)
+        text = "\n".join(lines)
+        self.assertIn("≈ 50%", text)
+        self.assertIn("2.00 GB", text)
+        self.assertIn("10.0 MB/s", text)
+
+    def test_root_only_status_no_sudo_by_default(self):
+        with patch.object(Path, "glob", return_value=[Path("/run/fixture")]), \
+                patch.object(Path, "lstat") as st, patch("os.access", return_value=False), \
+                patch.dict(GLOBALS, command=lambda *a: self.fail("unexpected subprocess")):
+            st.return_value.st_uid = 0
+            st.return_value.st_mode = 0o100600
+            st.return_value.st_nlink = 1
+            st.return_value.st_mtime = 10**12
+            self.assertIsNone(DASH["restic_status"](1, False))
+            with patch.dict(GLOBALS, command=self.read_protected_fixture):
+                self.assertEqual(DASH["restic_status"](1, True), (7, 42))
+            st.return_value.st_mtime = 1
+            self.assertIsNone(DASH["restic_status"](5, True))
+            st.return_value.st_mtime = 10**12
+            st.return_value.st_mode = 0o120777
+            self.assertIsNone(DASH["restic_status"](1, True))
+
+    def read_protected_fixture(self, *args):
+        self.assertEqual(args, ("/usr/bin/sudo", "-n", "--", "/usr/bin/tail", "-c",
+                                "65536", "/run/fixture"))
+        return json.dumps({"message_type": "status", "bytes_done": 7, "total_bytes": 42})
+
+
+if __name__ == "__main__":
+    unittest.main()

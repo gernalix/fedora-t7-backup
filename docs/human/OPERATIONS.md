@@ -34,6 +34,22 @@ findmnt /mnt/T7_BACKUP
 lsblk -o NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS
 ```
 
+Per seguire il backup senza avviarlo, esegui `scripts/t7-dashboard` dal
+repository. Con `--once` ottieni una sola lettura. Per richiamarlo da qualsiasi
+terminale puoi installare il solo comando nel tuo profilo con
+`install -Dm755 scripts/t7-dashboard ~/.local/bin/t7-dashboard`.
+Ctrl+C chiude la vista e lascia il servizio in esecuzione.
+
+La percentuale riguarda la copia. Con accesso al file di stato di Restic
+mostra i byte elaborati sul totale rilevato, che può variare durante la scansione.
+L'opzione facoltativa `--sudo` usa `sudo -n` solo per leggere la coda del file
+protetto con `tail`, se già autorizzato. In assenza dei dati, `≈` indica il
+tempo trascorso rispetto alla mediana delle ultime tre copie disponibili.
+Superata la mediana, la vista sospende la stima. I GB scritti sul T7
+provengono dai contatori del servizio e includono l'attività sul disco
+dopo compressione e deduplicazione. Anche a copia finita attendi la conferma
+di smontaggio e la notifica di successo.
+
 Solo per un backup manuale esplicitamente autorizzato:
 `sudo systemctl start t7-restic-backup.service`. Il job può anche applicare
 retention e manutenzione; non usarlo per leggere uno stato.

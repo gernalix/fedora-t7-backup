@@ -1,0 +1,236 @@
+#!/usr/bin/python3 -I
+"""Read-only terminal view of Fedora's automatic T7 backup."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import statistics
+import subprocess
+import sys
+import time
+
+UNIT = "t7-restic-backup.service"
+MOUNT = "/mnt/T7_BACKUP"
+GROUP = Path("/sys/fs/cgroup/system.slice") / UNIT
+
+
+def command(*args):
+    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=4,
+                                   text=True, errors="replace")
+
+
+def events(count, boot=False):
+    data = command("/usr/bin/journalctl", "--no-pager", "-u", UNIT, "-n", str(count),
+                   "-o", "json", "--output-fields=MESSAGE", *(["-b"] if boot else []))
+    for line in data.splitlines():
+        obj = json.loads(line)
+        if isinstance(obj.get("MESSAGE"), str):
+            yield int(obj["__REALTIME_TIMESTAMP"]) / 1e6, obj["MESSAGE"]
+
+
+def history():
+    durations = []
+    for _, msg in events(300):
+        match = re.search(r"\bduration_seconds=([0-9.]+) bytes_processed=", msg)
+        if match and float(match[1]) > 0:
+            durations.append(float(match[1]))
+    return durations[-3:]
+
+
+def snapshot():
+    info = command("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "-p", "Result")
+    props = dict(line.split("=", 1) for line in info.splitlines())
+    start = copy = None
+    phase = "In attesa"
+    failed = False
+    verified = closed = notified = saved = False
+    for stamp, msg in events(120, True):
+        if " phase=start " in msg:
+            start, copy, failed = stamp, None, False
+            verified = closed = notified = saved = False
+            phase = "Controllo disco"
+        if not start:
+            continue
+        if "repository=verified" in msg:
+            verified, phase = True, "Preparazione dati e database"
+        if " backup_start " in msg:
+            copy, phase = stamp, "Copia Restic"
+        if " duration_seconds=" in msg and " bytes_processed=" in msg:
+            saved, phase = True, "Gestione delle copie precedenti"
+        if "backup=success" in msg:
+            saved, phase = True, "Verifiche e manutenzione"
+        if "maintenance_check=" in msg:
+            phase = "Sincronizzazione"
+        if "unmount=success" in msg:
+            closed, phase = True, "Disco smontato · invio notifica"
+        if "result=failed" in msg or "notification_attempt=error" in msg:
+            failed = True
+        if "notification=success" in msg:
+            notified = True
+    state = props["ActiveState"]
+    if failed or state == "failed" or props["Result"] != "success":
+        phase = "Errore del servizio"
+    elif state == "inactive":
+        mounted = any(row.split()[4] == MOUNT for row in
+                      Path("/proc/self/mountinfo").read_text().splitlines())
+        phase = "Completato" if saved and closed and notified and not mounted else "Servizio inattivo"
+    elif closed and notified:
+        phase = "Chiusura del servizio"
+    return start, copy, phase, verified and not closed
+
+
+def counters():
+    # Match the mounted partition against the configured label, then use its parent.
+    part = next(row.split()[2] for row in Path("/proc/self/mountinfo").read_text().splitlines()
+                if row.split()[4] == MOUNT)
+    device = Path("/sys/dev/block", part).resolve(strict=True)
+    if Path("/dev/disk/by-label/T7_BACKUP").resolve(strict=True).name != device.name:
+        raise ValueError
+    disk = (device.parent / "dev").read_text().strip()
+    line = next(row for row in (GROUP / "io.stat").read_text().splitlines()
+                if row.split()[0] == disk)
+    fields = dict(pair.split("=") for pair in line.split()[1:])
+    return time.monotonic(), int(fields["rbytes"]), int(fields["wbytes"])
+
+
+def latest_status(data):
+    for line in reversed(data.splitlines()):
+        try:
+            obj = json.loads(line)
+            if obj.get("message_type") != "status":
+                continue
+            done, total = int(obj["bytes_done"]), int(obj["total_bytes"])
+            if 0 <= done <= total and total > 0:
+                return done, total
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+
+
+def restic_status(copy, sudo):
+    for path in Path("/run").glob("t7-restic-backup-result.??????.json"):
+        st = path.lstat()
+        if (st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_mtime < max(copy - 1, time.time() - 15)):
+            continue
+        args = ["/usr/bin/tail", "-c", "65536", str(path)]
+        if not os.access(path, os.R_OK):
+            if not sudo:
+                return None
+            args[:0] = ["/usr/bin/sudo", "-n", "--"]
+        return latest_status(command(*args))
+
+
+def progress(phase, elapsed, durations, status):
+    if phase == "Completato":
+        return 100, "Backup concluso e disco smontato"
+    if phase in ("Gestione delle copie precedenti", "Verifiche e manutenzione",
+                 "Sincronizzazione", "Disco smontato · invio notifica", "Chiusura del servizio"):
+        return 100, "Copia completata · procedura ancora in corso"
+    if phase != "Copia Restic":
+        return None, "Avanzamento della copia non disponibile"
+    if status:
+        done, total = status
+        return min(99.9, 100 * done / total), f"Restic · {done/1e9:.2f} / {total/1e9:.2f} GB elaborati"
+    if durations:
+        typical = statistics.median(durations)
+        pct = max(0, int(100 * elapsed / typical))
+        note = f"Stima sui tempi di copia · mediana {typical/60:.1f} min ({len(durations)} backup)"
+        if elapsed >= typical:
+            note = f"Stima superata di {clock(elapsed-typical)} · copia in corso"
+            return None, note
+        return pct, note
+    return None, "Percentuale non disponibile"
+
+
+def clock(seconds):
+    h, rem = divmod(int(max(0, seconds)), 3600)
+    return f"{h:02}:{rem//60:02}:{rem%60:02}"
+
+
+def draw(durations, prev, sudo, width):
+    start, copy, phase, mounted = snapshot()
+    now = time.time()
+    status = cur = None
+    if phase == "Copia Restic" and mounted:
+        try:
+            status = restic_status(copy, sudo)
+        except (OSError, subprocess.SubprocessError):
+            if sudo:
+                raise PermissionError from None
+    if mounted:
+        try:
+            cur = counters()
+        except (OSError, ValueError, StopIteration, KeyError):
+            pass
+    pct, note = progress(phase, now - (copy or now), durations, status)
+    label = "—" if pct is None else f"{pct:.1f}%" if status else f"{pct}%"
+    if pct is not None and not status and pct < 100:
+        label = "≈ " + label
+    n = max(6, min(52, width-15))
+    filled = int(n * (pct or 0) / 100)
+    bar = "█" * filled + "░" * (n-filled)
+    lines = [f"  T7   /   BACKUP FEDORA                 {time.strftime('%H:%M:%S')}",
+             "", "  " + phase, f"  {bar}  {label}", "  " + note, ""]
+    if start:
+        timing = "  Avvio " + time.strftime("%H:%M:%S", time.localtime(start))
+        if phase == "Copia Restic":
+            timing += "     Tempo di copia " + clock(now-copy)
+        lines.append(timing)
+    if cur:
+        lines.append(f"  Scritti sul T7   {cur[2]/1e9:7.2f} GB   ·   I/O del servizio")
+        if prev and cur[0] > prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]:
+            read, write = [(cur[i]-prev[i])/(cur[0]-prev[0])/1e6 for i in (1, 2)]
+            lines.append(f"  Scrittura      {write:7.1f} MB/s   Lettura {read:6.1f} MB/s")
+    lines += ["", "  " + ("Notifica inviata · disco smontato" if phase == "Completato"
+                        else "Attendi la notifica di successo prima di scollegare."),
+              "  Aggiornamento 2 s    ·    Ctrl+C chiude solo questa vista"]
+    return lines, cur
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="una sola lettura")
+    parser.add_argument("--sudo", action="store_true", help="usa sudo -n solo per leggere lo stato Restic")
+    args = parser.parse_args()
+    once = args.once or not sys.stdout.isatty()
+    prev, durations = None, None
+    try:
+        if not once:
+            print("\033[?1049h\033[?25l", end="")
+        while True:
+            width = max(1, shutil.get_terminal_size().columns-1)
+            try:
+                if durations is None:
+                    durations = history()
+                lines, prev = draw(durations, prev, args.sudo, width)
+            except PermissionError:
+                if args.sudo:
+                    args.sudo = False  # Never retry denied sudo automatically.
+                    print("Lettura protetta non disponibile. Uso i dati pubblici.", file=sys.stderr)
+                    continue
+                lines, prev = ["  Accesso allo stato non disponibile"], None
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                lines, prev = ["  Stato non disponibile · controllare il servizio T7"], None
+            if once:
+                print("\n".join(lines[:-1] if len(lines) > 1 else lines))
+                return int(len(lines) == 1)
+            colors = {0: "1;96", 2: "1;97", 3: "1;96", 4: "93", len(lines)-1: "2"}
+            if len(lines) == 1 or "Errore" in lines[2]:
+                colors[0] = colors[2] = "1;91"
+            elif "Completato" in lines[2]:
+                colors[2] = colors[3] = colors[4] = "1;92"
+            print("\033[H" + "\n".join(f"\033[2K\033[{colors.get(i,'0')}m{line[:width]}\033[0m"
+                  for i, line in enumerate(lines)) + "\033[J", flush=True, end="")
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not once:
+            print("\033[?25h\033[?1049l", end="")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
