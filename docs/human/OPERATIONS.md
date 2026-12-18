@@ -68,10 +68,24 @@ Solo per un backup manuale esplicitamente autorizzato:
 `sudo systemctl start t7-restic-backup.service`. Il job può anche applicare
 retention e manutenzione; non usarlo per leggere uno stato.
 
-Ogni collegamento crea un backup. `forget` applica 7 giornalieri, 5 settimanali,
-12 mensili e 3 annuali. State esplicito `0600` limita check 5% e prune a una
-volta/settimana e check completo a una volta/mese. Dopo successo, il reminder
-one-shot a 30 minuti notifica solo se il seriale è ancora sul bus.
+Ogni collegamento crea un backup. Dopo la copia, `forget` applica una sola
+volta la conservazione di 7 giornalieri, 5 settimanali, 12 mensili e 3 annuali
+per host e percorsi. Il file di stato con permessi `0600` limita il controllo
+del 5% e la pulizia a una volta ogni 7 giorni, la lettura completa a una volta
+ogni 30 giorni. Il promemoria a 30 minuti dal successo viene inviato solo se
+il seriale è ancora sul bus.
+
+Quando la pulizia è dovuta, il servizio esegue `restic prune` con i parametri
+standard anche se non sono scadute altre copie in quel momento. Confronta gli
+identificativi degli snapshot prima e dopo e, se cambiano gli indici, esegue
+un controllo strutturale senza ripetere la lettura dei dati. Un errore
+interrompe il job prima dell'aggiornamento dello stato delle manutenzioni.
+Nel registro cerca `retention_prune_success=yes`, `snapshots_unchanged=yes`
+e `index_check=verified` oppure `index_check=unchanged`. Il valore
+`space_delta_bytes` è la differenza tra i byte disponibili sul filesystem
+dopo e prima della pulizia, misurati dopo la sincronizzazione. Un valore
+positivo indica spazio recuperato. Zero è possibile anche dopo una pulizia
+correttamente eseguita.
 
 Durante il backup systemd limita a 120 MB/s le letture del servizio sul disco
 fisico che contiene `/home`. Il limite riduce la contesa con le applicazioni
@@ -232,6 +246,19 @@ Inclusi: `/home`, `/root`, `/etc`, `/usr/local`, `/opt`, `/var/lib`,
 `/var/spool`, `/var/www`, `/srv`, `/boot`. Esclusi: cache, Trash, SDK Android
 scaricabile, repository Flatpak, coredump, layer immagine Podman, filesystem
 virtuali, tmp, swap, T7 e repository stesso. Mount annidati non vengono seguiti.
+
+Oltre a `config/excludes.txt`, la funzione `backup_files` in
+`scripts/t7-restic-backup` elenca le sottocartelle rigenerabili di
+`build/intermediates` per i moduli Android di PersonalHub e twig-personal.
+Le regole sono circoscritte ai progetti in `~/projects`, ai loro worktree
+attivi e alla sottocartella `original` dei worktree conservati da
+codex-github-autosync. Riguardano compilazioni, risorse unite e librerie
+elaborate. Restano inclusi i sorgenti, le configurazioni, le chiavi di firma
+nelle loro sedi, gli output di rilascio, i simboli nativi, le mappe di
+offuscamento e gli AAB in `intermediary_bundle`. Non tenere file unici in
+directory di compilazione rigenerate da Gradle. Le regole valgono per le
+nuove copie. I dati precedenti rimangono recuperabili finché li referenzia
+almeno uno snapshot conservato.
 
 Il database SQLite attivo di Fedora System Monitor viene copiato online e
 verificato prima del backup. I file DB/WAL/SHM live sono esclusi. Per gli

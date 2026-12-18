@@ -75,6 +75,84 @@ printf 'FINISHED\n'
             self.assertEqual(warnings.read_text(), "find: synthetic I/O error\n")
 
 
+class PruneTests(unittest.TestCase):
+    def invoke(self, scenario):
+        source = (ROOT / "scripts" / "t7-restic-backup").read_text()
+        definitions, dispatch = source.split("\nrequire_root\nACTION=", 1)
+        # Exercise the actual dispatch with all device and repository calls replaced.
+        dispatch = 'case "$ACTION" in' + dispatch.split('case "$ACTION" in', 1)[1]
+        fixture = r'''
+ACTION=prune
+require_repository() { :; }
+available_bytes() {
+    if [[ -e "$TEST_DIR/pruned" ]]; then echo 2048; else echo 1024; fi
+}
+restic() {
+    printf '%s\n' "$*" >>"$TEST_DIR/calls"
+    if [[ $1 == unlock ]]; then
+        echo 'stale lock removed'
+        [[ $SCENARIO != unlock_error ]] || return 7
+        return 0
+    fi
+    case "$1 $2" in
+        'list snapshots')
+            if [[ $SCENARIO == *lock* && ! -e "$TEST_DIR/tried" ]]; then
+                touch "$TEST_DIR/tried"
+                return 11
+            fi
+            if [[ -e "$TEST_DIR/pruned" ]]; then
+                if [[ $SCENARIO == changed_snapshot ]]; then echo other; else printf 'b\na\n'; fi
+            elif [[ $SCENARIO != empty ]]; then
+                printf 'a\nb\n'
+            fi ;;
+        'list index')
+            if [[ ! -e "$TEST_DIR/pruned" || $SCENARIO == unchanged ]]; then
+                echo first
+            elif [[ $SCENARIO == list_error ]]; then
+                return 17
+            else
+                echo next
+            fi ;;
+        'prune --retry-lock')
+            [[ $SCENARIO != failed ]] || return 9
+            touch "$TEST_DIR/pruned" ;;
+        'check --retry-lock')
+            [[ $SCENARIO != bad_index ]] || return 8 ;;
+        *) return 99 ;;
+    esac
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                ["bash"], input=definitions + fixture + dispatch, text=True, capture_output=True,
+                env={"PATH": "/usr/bin:/bin", "SCENARIO": scenario, "TEST_DIR": folder}, timeout=10,
+            )
+            return result, (Path(folder) / "calls").read_text().splitlines()
+
+    def test_prune_does_not_repeat_retention_or_an_unchanged_check(self):
+        for scenario, checks in (("unchanged", 0), ("changed", 1), ("stale_lock", 1)):
+            with self.subTest(scenario=scenario):
+                result, calls = self.invoke(scenario)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls.count("prune --retry-lock 2m"), 1)
+                self.assertEqual(calls.count("unlock"), int(scenario == "stale_lock"))
+                self.assertFalse(any(c.startswith("forget") for c in calls))
+                self.assertEqual(calls.count("check --retry-lock 2m"), checks)
+                self.assertIn("retention_prune_success=yes snapshots_unchanged=yes", result.stdout)
+                self.assertIn("index_check=" + ("verified" if checks else "unchanged"), result.stdout)
+                self.assertIn("space_delta_bytes=1024", result.stdout)
+
+    def test_no_success_when_prune_or_inventory_or_check_fails(self):
+        for scenario, code in (("empty", 61), ("failed", 9), ("changed_snapshot", 63),
+                               ("list_error", 17), ("bad_index", 8), ("unlock_error", 7)):
+            with self.subTest(scenario=scenario):
+                result, calls = self.invoke(scenario)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertNotIn("retention_prune_success", result.stdout)
+                if scenario in ("empty", "unlock_error"):
+                    self.assertNotIn("prune --retry-lock 2m", calls)
+
+
 class NotifyBehaviorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
