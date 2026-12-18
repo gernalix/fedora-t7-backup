@@ -115,6 +115,22 @@ class EndpointTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_require_every_temporary_mount_to_be_private(self):
+        run = Mock()
+        flags = SimpleNamespace(f_flag=os.ST_RDONLY)
+        with patch("os.unshare", create=True), patch.object(os, "CLONE_NEWNS", 0x20000, create=True), \
+                patch("os.statvfs", return_value=flags), patch.dict(APP, output=run):
+            for value in ("private", "private\nprivate"):
+                run.return_value = value
+                APP["private_namespace"]()
+            for value in ("", "private\nshared", "slave\nprivate", "private,shared", "shared"):
+                run.return_value = value
+                with self.assertRaisesRegex(Refused, "namespace"):
+                    APP["private_namespace"]()
+            flags.f_flag = 0
+            with self.assertRaisesRegex(Refused, "root_writable"):
+                APP["private_namespace"]()
+
     def test_existing_locks_remain_visible_and_original_is_unchanged(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)

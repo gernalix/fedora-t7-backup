@@ -253,15 +253,21 @@ def restic(mode, view, cache, credential):
     return {"count": len(dates), "first": dates[0], "dates": dates[-50:]}
 
 
-def inspect(mode):
-    require(mode in ("history", "copies", "structure"), "operation")
+def private_namespace():
     # PrivateMounts plus an additional, explicitly private mount namespace.
     # No need for CAP_SYS_PTRACE to inspect the system manager's namespace.
     os.unshare(os.CLONE_NEWNS)
     output("/usr/bin/mount", "-i", "-n", "--make-rprivate", "/")
-    require(os.statvfs("/").f_flag & os.ST_RDONLY and
-            output("/usr/bin/findmnt", "-nro", "PROPAGATION", "-T", "/tmp") == "private",
-            "namespace")
+    require(os.statvfs("/").f_flag & os.ST_RDONLY, "root_writable")
+    # PrivateTmp can stack mounts at /tmp. Require at least one result,
+    # and check every reported layer rather than trusting only the top one.
+    flags = output("/usr/bin/findmnt", "-nro", "PROPAGATION", "-T", "/tmp")
+    require(set(flags.splitlines()) == {"private"}, "namespace")
+
+
+def inspect(mode):
+    require(mode in ("history", "copies", "structure"), "operation")
+    private_namespace()
     cred = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "restic-password"
     require(cred.is_file() and not cred.is_symlink() and cred.stat().st_size, "credential")
     with locked():
