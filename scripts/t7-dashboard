@@ -104,7 +104,8 @@ def latest_status(data):
                 continue
             done, total = int(obj["bytes_done"]), int(obj["total_bytes"])
             if 0 <= done <= total and total > 0:
-                return done, total
+                remaining = obj.get("seconds_remaining")
+                return done, total, remaining
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             continue
 
@@ -132,7 +133,7 @@ def progress(phase, elapsed, durations, status):
     if phase != "Copia Restic":
         return None, "Avanzamento della copia non disponibile"
     if status:
-        done, total = status
+        done, total = status[:2]
         return min(99.9, 100 * done / total), f"Restic · {done/1e9:.2f} / {total/1e9:.2f} GB elaborati"
     if durations:
         typical = statistics.median(durations)
@@ -148,6 +149,26 @@ def progress(phase, elapsed, durations, status):
 def clock(seconds):
     h, rem = divmod(int(max(0, seconds)), 3600)
     return f"{h:02}:{rem//60:02}:{rem%60:02}"
+
+
+def forecast(now, elapsed, durations, status):
+    if status:
+        done, total, remaining = status
+        source = "Restic"
+        if type(remaining) is not int or remaining <= 0:
+            if elapsed <= 0 or done <= 0 or done >= total:
+                return "Tempo residuo in calcolo"
+            remaining = max(1, round(elapsed * (total - done) / done))
+            source = "media"
+    elif durations and 0 <= elapsed < statistics.median(durations):
+        remaining = max(1, round(statistics.median(durations) - elapsed))
+        source = "storico"
+    else:
+        return "Tempo residuo non disponibile"
+    if remaining > 7 * 86400:
+        return "Tempo residuo in calcolo"
+    end = time.strftime("%H:%M:%S", time.localtime(now + remaining))
+    return f"Residuo ≈ {clock(remaining)}   Fine copia ≈ {end}   ({source})"
 
 
 def draw(durations, prev, sudo, width):
@@ -179,6 +200,8 @@ def draw(durations, prev, sudo, width):
         if phase == "Copia Restic":
             timing += "     Tempo di copia " + clock(now-copy)
         lines.append(timing)
+        if phase == "Copia Restic":
+            lines.append("  " + forecast(now, now-copy, durations, status))
     if cur:
         lines.append(f"  Scritti sul T7   {cur[2]/1e9:7.2f} GB   ·   I/O del servizio")
         if prev and cur[0] > prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]:
@@ -217,7 +240,7 @@ def main():
             if once:
                 print("\n".join(lines[:-1] if len(lines) > 1 else lines))
                 return int(len(lines) == 1)
-            colors = {0: "1;96", 2: "1;97", 3: "1;96", 4: "93", len(lines)-1: "2"}
+            colors = {7: "1;96", 0: "1;96", 2: "1;97", 3: "1;96", 4: "93", len(lines)-1: "2"}
             if len(lines) == 1 or "Errore" in lines[2]:
                 colors[0] = colors[2] = "1;91"
             elif "Completato" in lines[2]:

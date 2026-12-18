@@ -45,7 +45,13 @@ mostra i byte elaborati sul totale rilevato, che può variare durante la scansio
 L'opzione facoltativa `--sudo` usa `sudo -n` solo per leggere la coda del file
 protetto con `tail`, se già autorizzato. In assenza dei dati, `≈` indica il
 tempo trascorso rispetto alla mediana delle ultime tre copie disponibili.
-Superata la mediana, la vista sospende la stima. I GB scritti sul T7
+Superata la mediana, la vista sospende la stima. Il tempo residuo e l'ora
+prevista riguardano solo la copia. La fonte indicata è Restic quando comunica
+i secondi residui, altrimenti la velocità media dei byte elaborati dall'inizio
+della copia oppure lo storico quando mancano i contatori. La previsione può
+cambiare mentre Restic trova altri file o riusa dati già salvati.
+
+I GB scritti sul T7
 provengono dai contatori del servizio e includono l'attività sul disco
 dopo compressione e deduplicazione. Anche a copia finita attendi la conferma
 di smontaggio e la notifica di successo.

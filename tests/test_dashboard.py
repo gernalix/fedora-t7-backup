@@ -15,12 +15,27 @@ class DashboardTests(unittest.TestCase):
                   "current_files": ["/private"]}
         data = 'broken\n' + json.dumps(record) + '\n{"message_type":'
         status = DASH["latest_status"](data)
-        self.assertEqual(status, (20, 80))
+        self.assertEqual(status, (20, 80, None))
         pct, info = DASH["progress"]("Copia Restic", 99, [100], status)
         self.assertEqual(pct, 25)
         self.assertNotIn("/private", info)
         for total in (0, 10, None):
             self.assertIsNone(DASH["latest_status"](json.dumps(dict(record, total_bytes=total))))
+
+    def test_time_to_finish(self):
+        forecast = DASH["forecast"]
+        with patch("time.strftime", return_value="10:00:15") as fmt:
+            line = forecast(1000, 60, [300], (25, 100, 15))
+            self.assertIn("00:00:15", line)
+            self.assertIn("10:00:15", line)
+            self.assertIn("(Restic)", line)
+            fmt.assert_called_once_with("%H:%M:%S", DASH["time"].localtime(1015))
+        for missing in (None, 0, -1, "bad"):
+            self.assertIn("00:03:00", forecast(1000, 60, [300], (25, 100, missing)))
+        self.assertIn("00:04:00", forecast(1000, 60, [300], None))
+        self.assertNotIn("Fine copia", forecast(1000, 300, [300], None))
+        self.assertNotIn("Fine copia", forecast(1000, 60, [], (0, 10, None)))
+        self.assertNotIn("Fine copia", forecast(1000, 60, [], (10, 10, 0)))
 
     def test_no_false_completion(self):
         progress = DASH["progress"]
@@ -57,6 +72,7 @@ class DashboardTests(unittest.TestCase):
             lines, _ = DASH["draw"]([120], (3, 0, 1_980_000_000), False, 68)
         text = "\n".join(lines)
         self.assertIn("≈ 50%", text)
+        self.assertIn("Residuo ≈ 00:01:00", text)
         self.assertIn("2.00 GB", text)
         self.assertIn("10.0 MB/s", text)
 
@@ -70,7 +86,7 @@ class DashboardTests(unittest.TestCase):
             st.return_value.st_mtime = 10**12
             self.assertIsNone(DASH["restic_status"](1, False))
             with patch.dict(GLOBALS, command=self.read_protected_fixture):
-                self.assertEqual(DASH["restic_status"](1, True), (7, 42))
+                self.assertEqual(DASH["restic_status"](1, True), (7, 42, 30))
             st.return_value.st_mtime = 1
             self.assertIsNone(DASH["restic_status"](5, True))
             st.return_value.st_mtime = 10**12
@@ -80,7 +96,7 @@ class DashboardTests(unittest.TestCase):
     def read_protected_fixture(self, *args):
         self.assertEqual(args, ("/usr/bin/sudo", "-n", "--", "/usr/bin/tail", "-c",
                                 "65536", "/run/fixture"))
-        return json.dumps({"message_type": "status", "bytes_done": 7, "total_bytes": 42})
+        return json.dumps({"message_type": "status", "bytes_done": 7, "total_bytes": 42, "seconds_remaining": 30})
 
 
 if __name__ == "__main__":
