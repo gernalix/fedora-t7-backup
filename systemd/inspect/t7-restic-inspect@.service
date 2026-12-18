@@ -1,0 +1,39 @@
+[Unit]
+Description=T7 private read-only repository inspection
+CollectMode=inactive-or-failed
+Requires=t7-restic-vault-prepare.service
+After=t7-restic-vault-prepare.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -ISB /usr/local/libexec/t7-restic-inspect inspect
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+LoadCredential=restic-password:/run/bitwarden-fedora-t7/restic_password
+DevicePolicy=closed
+DeviceAllow=/dev/disk/by-label/T7_BACKUP r
+PrivateMounts=yes
+Nice=10
+IOSchedulingClass=idle
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETPCAP
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=mnt
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0
+MemoryMax=4G
+RuntimeMaxSec=15min
+TimeoutStopSec=15s
+Restart=no

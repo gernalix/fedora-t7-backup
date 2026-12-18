@@ -9,6 +9,7 @@ riuscito, uno snapshot leggibile e un ripristino verificato sono prove diverse.
 | Capire se il job è finito o se posso scollegare il disco | [Trigger, stato e backup manuale](human/OPERATIONS.md#collegamento-automatico-stato-e-backup-manuale) e [troubleshooting](human/troubleshooting.md) |
 | Verificare un disco assente, sbagliato o un mount sospetto | [Identità e architettura](human/OPERATIONS.md#identità-e-architettura) e [registro incidenti](human/INCIDENT_REGISTRY.md) |
 | Leggere snapshot o statistiche nel repository autorizzato | [Snapshot e statistiche](human/OPERATIONS.md#elencare-snapshot-e-statistiche) e [preparazione credenziale](human/OPERATIONS.md#custodia-bitwarden-e-recupero-offline) |
+| Verificare T7 senza sudo da Codex Desktop oppure revocare l’accesso | [Verifiche locali in sola lettura](human/OPERATIONS.md#verifiche-locali-in-sola-lettura), [identità](human/OPERATIONS.md#identità-e-architettura) e [credenziale](human/OPERATIONS.md#custodia-bitwarden-e-recupero-offline) |
 | Recuperare un file, la home o il ThinkPad | [Ripristino di un file o della home](human/OPERATIONS.md#ripristinare-un-file-o-la-home) e [disaster recovery](human/OPERATIONS.md#disaster-recovery-fedora) |
 | Trovare cosa è incluso o escluso dallo snapshot | [Inclusioni, esclusioni e database](human/OPERATIONS.md#inclusioni-esclusioni-e-database) |
 | Usare T7 come seconda copia di un export grande | [Seconda copia nella home](human/OPERATIONS.md#seconda-copia-di-un-export-grande-nella-home) |

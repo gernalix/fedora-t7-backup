@@ -1,0 +1,14 @@
+[Unit]
+Description=T7 local backup counters for the desktop account
+
+[Socket]
+ListenStream=/run/t7-restic-progress.sock
+SocketUser=root
+SocketGroup=daniele
+SocketMode=0660
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -4,6 +4,10 @@ set -Eeuo pipefail
 readonly ACTIVITY_ID=684219
 if [[ $EUID -ne 0 ]]; then exec sudo "$0" "$@"; fi
 
+if [[ -f /usr/local/libexec/t7-restic-inspect ]]; then
+    /usr/bin/python3 -ISB "$(dirname "${BASH_SOURCE[0]}")/t7-inspection-setup" remove
+fi
+
 systemctl disable --now t7-restic-backup.timer t7-restic-check.timer t7-restic-maintenance.timer \
     t7-restic-notify-retry.timer 2>/dev/null || true
 systemctl stop t7-restic-backup.service t7-restic-reminder.timer t7-restic-reminder.service \

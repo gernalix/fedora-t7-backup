@@ -68,6 +68,9 @@ runtime:
   - t7-restic-vault-prepare.service must finish successfully before t7-restic-backup.service
     acquires its credential.
   - t7-restic-backup.service owns the gated backup lifecycle.
+  - Optional t7-restic-progress.socket and t7-restic-inspect.socket serve fixed
+    local read-only queries for the desktop account. Only the repository
+    inspection service requires the ordered existing credential preparer.
   - t7-restic-reminder.service and t7-restic-notify-retry.service handle deduplicated
     reminder and queued delivery; source verification never starts them.
   timers:

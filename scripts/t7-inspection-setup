@@ -1,0 +1,150 @@
+#!/usr/bin/python3 -I
+"""Opt-in setup for T7 inspection only. Does not install or activate the backup."""
+import grp
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SYSTEM = Path("/etc/systemd/system")
+HELPER = Path("/usr/local/libexec/t7-restic-inspect")
+UNITS = ("t7-restic-progress@.service", "t7-restic-inspect@.service",
+         "t7-restic-progress.socket", "t7-restic-inspect.socket")
+SOCKETS = UNITS[-2:]
+ENDPOINTS = ("progress", "copies", "structure", "history")
+ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "cat"}
+
+
+def need(ok, what):
+    if not ok:
+        raise SystemExit("T7 · " + what)
+
+
+def run(*args, check=True):
+    return subprocess.run(args, check=check, stdin=subprocess.DEVNULL, env=ENV,
+                          stdout=subprocess.PIPE, text=True, timeout=90).stdout.strip()
+
+
+def ctl(*args, **kw):
+    return run("/usr/bin/systemctl", "--no-ask-password", *args, **kw)
+
+
+def verify_account():
+    user = pwd.getpwnam("daniele")
+    group = grp.getgrnam("daniele")
+    need(user.pw_uid != 0 and group.gr_gid == user.pw_gid and group.gr_gid != 0
+         and set(group.gr_mem) <= {"daniele"}
+         and {p.pw_name for p in pwd.getpwall() if p.pw_gid == group.gr_gid} == {"daniele"},
+         "serve il gruppo privato dell'utente daniele")
+    return group.gr_gid
+
+
+def trusted(path, directory=False):
+    st = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    need(kind(st.st_mode) and path.resolve(strict=True) == path and st.st_uid == 0
+         and not st.st_mode & 0o022, "percorso di sistema non sicuro " + str(path))
+
+
+def verify_sockets(gid):
+    for unit in SOCKETS:
+        need(ctl("is-active", unit) == "active" and ctl("is-enabled", unit) == "enabled"
+             and ctl("show", unit, "-p", "FragmentPath", "--value") == str(SYSTEM / unit),
+             "attivazione non confermata")
+    for mode in ENDPOINTS:
+        st = Path("/run/t7-restic-" + mode + ".sock").lstat()
+        need(stat.S_ISSOCK(st.st_mode) and (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) ==
+             (0, gid, 0o660), "permessi del canale non validi")
+
+
+def payloads():
+    data = {HELPER: (ROOT / "scripts" / HELPER.name).read_bytes()}
+    for unit in UNITS:
+        data[SYSTEM / unit] = (ROOT / "systemd/inspect" / unit).read_bytes()
+    compile(data[HELPER], HELPER.name, "exec")
+    return data
+
+
+def write_new(path, data, mode):
+    # Exclusive creation. Never replace a file belonging to another installation.
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".t7-read-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.link(temp, path)
+    finally:
+        os.unlink(temp)
+
+
+def install(data):
+    gid = verify_account()
+    for path in (SYSTEM, HELPER.parent):
+        trusted(path, True)
+    for path in (HELPER.parent / "t7-restic-backup", HELPER.parent / "fedora-t7-vault-prepare",
+                 SYSTEM / "t7-restic-vault-prepare.service"):
+        trusted(path)
+    for path in data:
+        need(not os.path.lexists(path), "destinazione già presente " + str(path))
+    for mode in ENDPOINTS:
+        need(not os.path.lexists("/run/t7-restic-" + mode + ".sock"), "canale già presente")
+    for unit in UNITS:
+        need(not os.path.lexists(SYSTEM / "sockets.target.wants" / unit), "unità già collegata")
+    created = []
+    activating = False
+    try:
+        for path, content in data.items():
+            write_new(path, content, 0o755 if path == HELPER else 0o644)
+            created.append(path)
+            run("/usr/sbin/restorecon", "-F", str(path))
+            run("/usr/sbin/matchpathcon", "-V", str(path))
+            trusted(path)
+            need(path.read_bytes() == content, "errore di verifica " + str(path))
+        run("/usr/bin/systemd-analyze", "verify", "--generators=no", "--recursive-errors=no",
+            *(str(SYSTEM / unit) for unit in UNITS))
+        ctl("daemon-reload")
+        activating = True
+        ctl("enable", "--now", *SOCKETS)
+        verify_sockets(gid)
+    except BaseException:
+        if activating:
+            ctl("disable", "--now", *SOCKETS, check=False)
+        for path in reversed(created):
+            if path.read_bytes() == data[path]:
+                path.unlink()
+        ctl("daemon-reload", check=False)
+        raise
+    print("T7 · verifiche abilitate per daniele · backup non avviato")
+
+
+def remove(data):
+    # Refuse to unlink changed files or terminate an in-flight inspection.
+    for path, expected in data.items():
+        trusted(path)
+        need(path.read_bytes() == expected, "versione locale diversa " + str(path))
+    for unit in SOCKETS:
+        need(ctl("show", unit, "-p", "NConnections", "--value") == "0",
+             "verifica in corso, attendi lo smontaggio")
+    ctl("disable", "--now", *SOCKETS)
+    for path in data:
+        path.unlink()
+    ctl("daemon-reload")
+    print("T7 · accesso alle verifiche revocato · backup invariato")
+
+
+def main():
+    need(sys.argv[1:] in (["install"], ["remove"]), "usa install oppure remove")
+    need(os.geteuid() == 0, "installazione e rimozione richiedono l'amministratore")
+    os.umask(0o077)
+    os.chdir("/")
+    (install if sys.argv[1] == "install" else remove)(payloads())
+
+
+if __name__ == "__main__":
+    main()

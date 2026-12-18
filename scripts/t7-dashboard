@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -16,6 +18,86 @@ UNIT = "t7-restic-backup.service"
 MOUNT = "/mnt/T7_BACKUP"
 FULL = "Verifica completa del T7 · copia terminata"
 GROUP = Path("/sys/fs/cgroup/system.slice") / UNIT
+INSPECTION = "Verifica in sola lettura in corso · non scollegare il T7"
+SOCKETS = {name: Path("/run/t7-restic-" + name + ".sock")
+           for name in ("progress", "copies", "structure", "history")}
+
+
+def query(mode):
+    # Connection only. No shell, arguments, file names or request payload.
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(3 if mode == "progress" else 960)
+        peer.connect(str(SOCKETS[mode]))
+        uid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+        if uid != 0:
+            raise PermissionError
+        with peer.makefile("rb") as stream:
+            raw = stream.readline(8192)
+        if not raw.endswith(b"\n"):
+            raise ValueError
+        row = json.loads(raw)
+        if (not isinstance(row, dict) or type(row.get("ok")) is not bool
+                or (row["ok"] and row.get("mode") != mode)):
+            raise ValueError
+        return row
+
+
+def checking():
+    if not SOCKETS["copies"].exists():
+        return False
+    return command("/usr/bin/systemctl", "show", "t7-restic-inspect.socket",
+                   "-p", "NConnections", "--value").strip() != "0"
+
+
+def protected_status(copy):
+    if not SOCKETS["progress"].exists():
+        return
+    try:
+        p = query("progress")["progress"]
+        done, total = p["bytes_done"], p["total_bytes"]
+        now = time.time()
+        if (max(copy - 1, now - 15) <= p["updated"] <= now + 1 and
+                type(done) is int and type(total) is int and 0 <= done <= total and total > 0):
+            return done, total, p.get("seconds_remaining")
+    except (OSError, KeyError, TypeError, ValueError):
+        return
+
+
+def report(mode):
+    if mode == "progress":
+        row = query(mode)
+        start, since, phase, mounted = snapshot()
+        row.update(phase=phase, started=start, phase_since=since, backup_mount=mounted)
+        if phase != "Copia Restic" or not mounted or row.get("progress", {}).get("updated", 0) < since - 1:
+            row.pop("progress", None)
+        elif "progress" in row:
+            p = row["progress"]
+            p["percent"] = round(100 * p["bytes_done"] / p["total_bytes"], 2)
+        return row
+
+    # Refuse before contacting the credential consumer, including on an
+    # absent drive or while the ordinary backup is still running.
+    if not SOCKETS[mode].exists():
+        return {"ok": False, "error": "not_installed"}
+    if not Path("/dev/disk/by-label/T7_BACKUP").is_block_device():
+        return {"ok": False, "error": "absent"}
+    if (checking() or os.path.ismount(MOUNT) or
+            command("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState",
+                    "--value").strip() != "inactive"):
+        return {"ok": False, "error": "busy"}
+    row = query(mode)
+    if row["ok"] and not (row.get("unmounted") is True and row.get("read_only") is True):
+        raise ValueError
+    return row
+
+
+def show_report(mode):
+    try:
+        row = report(mode)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        row = {"ok": False, "error": "unavailable"}
+    print(json.dumps(row, ensure_ascii=False, sort_keys=True))
+    return int(not row["ok"] or row.get("structure_ok") is False)
 
 
 def command(*args):
@@ -88,7 +170,10 @@ def snapshot():
     elif state == "inactive":
         mounted = any(row.split()[4] == MOUNT for row in
                       Path("/proc/self/mountinfo").read_text().splitlines())
-        phase = "Completato" if saved and closed and notified and not mounted else "Servizio fermo · esito non confermato"
+        if checking():
+            phase = INSPECTION
+        else:
+            phase = "Completato" if saved and closed and notified and not mounted else "Servizio fermo · esito non confermato"
     elif closed and notified:
         phase = "Chiusura del servizio"
     return start, phase_since, phase, verified and not closed
@@ -123,6 +208,9 @@ def latest_status(data):
 
 
 def restic_status(copy, sudo):
+    status = protected_status(copy)
+    if status:
+        return status
     for path in Path("/run").glob("t7-restic-backup-result.??????.json"):
         st = path.lstat()
         if (st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
@@ -264,7 +352,8 @@ def draw(durations, prev, sudo, width, sample=None):
         if prev and cur[0] > prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]:
             read, write = [(cur[i]-prev[i])/(cur[0]-prev[0])/1e6 for i in (1, 2)]
             lines.append(f"  Scrittura      {write:7.1f} MB/s   Lettura {read:6.1f} MB/s")
-    lines += ["", "  " + ("Notifica inviata · puoi scollegare il T7" if phase == "Completato"
+    lines += ["", "  " + ("Attendi la fine della verifica e lo smontaggio" if phase == INSPECTION
+                        else "Notifica inviata · puoi scollegare il T7" if phase == "Completato"
                         else "Attendi la notifica di successo prima di scollegare."),
               "  Aggiornamento 2 s    ·    Ctrl+C chiude solo questa vista"]
     return lines, cur
@@ -274,7 +363,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="una sola lettura")
     parser.add_argument("--sudo", action="store_true", help="usa sudo -n solo per leggere lo stato Restic")
+    group = parser.add_mutually_exclusive_group()
+    for flag, mode, description in (
+        ("--stato", "progress", "contatori protetti e stato del backup"),
+        ("--copie", "copies", "date delle copie e spazio disponibile"),
+        ("--storico", "history", "date delle copie nell'archivio storico"),
+        ("--struttura", "structure", "controllo strutturale del repository attuale"),
+    ):
+        group.add_argument(flag, dest="report", action="store_const", const=mode,
+                           help=description + " (sola lettura, JSON)")
     args = parser.parse_args()
+    if args.report:
+        if args.sudo:
+            parser.error("le verifiche non usano sudo")
+        return show_report(args.report)
     once = args.once or not sys.stdout.isatty()
     prev, durations = None, None
     sample = {}

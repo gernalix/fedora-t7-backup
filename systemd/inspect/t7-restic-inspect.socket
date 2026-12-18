@@ -1,0 +1,16 @@
+[Unit]
+Description=T7 local read-only repository checks for the desktop account
+
+[Socket]
+ListenStream=/run/t7-restic-copies.sock
+ListenStream=/run/t7-restic-history.sock
+ListenStream=/run/t7-restic-structure.sock
+SocketUser=root
+SocketGroup=daniele
+SocketMode=0660
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

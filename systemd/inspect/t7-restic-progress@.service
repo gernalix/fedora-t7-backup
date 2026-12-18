@@ -1,0 +1,32 @@
+[Unit]
+Description=T7 sanitized backup counters
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -ISB /usr/local/libexec/t7-restic-inspect progress
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+PrivateDevices=yes
+CapabilityBoundingSet=
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0
+MemoryMax=96M
+RuntimeMaxSec=10s
+TimeoutStopSec=15s
+Restart=no

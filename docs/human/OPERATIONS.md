@@ -98,6 +98,80 @@ Disabilitare temporaneamente il trigger: rinominare con prudenza la regola
 `/etc/udev/rules.d/90-t7-name.rules`, poi `sudo udevadm control --reload-rules`;
 ripristinarla e ricaricare per riattivare. Non modificare UUID/seriale.
 
+## Verifiche locali in sola lettura
+
+Per il monitoraggio da Codex Desktop o da un terminale senza privilegi si può
+abilitare un accesso facoltativo per l’account locale `daniele`. Dal checkout
+verificato, dopo l’installazione del backup e con il servizio fermo, l’utente
+installa la dashboard e un amministratore abilita i due socket locali una volta.
+
+```bash
+install -Dm755 scripts/t7-dashboard ~/.local/bin/t7-dashboard
+sudo /usr/bin/python3 -ISB scripts/t7-inspection-setup install
+```
+
+L’installazione verifica proprietari e gruppo privato, rifiuta destinazioni
+preesistenti e attiva solo i canali locali. Non avvia il backup, non cambia
+`sudoers`, polkit, udev o i timer. I socket sono attivi anche dopo il riavvio.
+Ogni processo dell’account può chiedere le stesse letture, incluse altre app.
+L’accesso non distingue le chat e non è una concessione generale di privilegi.
+Non eseguire la dashboard con `sudo`. La semplice apertura della dashboard non
+richiede il montaggio. Quando il servizio sta copiando usa i contatori recenti
+di Restic, se disponibili, e altrimenti mantiene la stima storica.
+
+| Comando senza privilegi | Effetto |
+| --- | --- |
+| `t7-dashboard --once` | Stato e stima di avanzamento leggibili nel terminale. |
+| `t7-dashboard --stato` | JSON con fase, contatori disponibili, ultimo snapshot registrato e tempi delle manutenzioni. Non monta il disco e non apre il vault. |
+| `t7-dashboard --copie` | JSON con numero, prima data, ultime 50 date e spazio libero del repository attuale. |
+| `t7-dashboard --storico` | Stesso elenco per il solo archivio separato `restic-fedora-corrupt-20261103`. |
+| `t7-dashboard --struttura` | `restic check` dei metadati attuali su richiesta, senza lettura completa dei pacchetti. |
+
+Per le tre richieste sul supporto, eseguire prima `dim resolve T7 --json` e
+riconciliare l’identità con quella persistente del backup. Usare il disco
+già collegato, dopo il normale smontaggio. Collegarlo può avviare un nuovo
+backup. Un controllo non ripete di sua iniziativa quelli periodici. Tenere il
+T7 collegato fino al termine della richiesta. Non fidarsi della sola assenza di
+un mount nella sessione desktop, perché il controllo ha un namespace privato.
+La risposta positiva riporta `read_only=true` e `unmounted=true`. La verifica
+strutturale deve avere anche `structure_ok=true`. Non prova il ripristino di
+ogni file. Un errore oppure un’interruzione della connessione richiede la
+verifica di unità, operazioni sul dispositivo e smontaggio prima dello scollegamento.
+
+I file in `systemd/inspect` sono separati dall’installazione ordinaria. systemd
+avvia il programma protetto da root soltanto su connessione a socket Unix
+`root:daniele 0660`. L’identità del chiamante proviene dal kernel.
+L’operazione è determinata dal socket e il programma non legge comandi o
+percorsi dal chiamante. Il servizio di avanzamento non ha capacità aggiuntive
+né credenziali. Il servizio di ispezione usa il preparatore Bitwarden Fedora
+già configurato per `FEDORA_T7_BACKUP_PASSWORD` e `LoadCredential` a ogni
+avvio. Non restituisce password, elenco dei file, errori grezzi o contenuti.
+
+Il controllo acquisisce entrambi i lock locali nell’ordine del backup, richiede
+il servizio inattivo, verifica modello, seriale, bus, partizione, UUID, etichetta
+e sequenza del dispositivo. Monta ext4 con `ro,noload,nodev,nosuid,noexec` in
+un namespace privato. Solo la cartella dei lock è sostituita temporaneamente
+nella vista privata da una copia locale che include i lock esistenti. Restic
+gira senza capacità, con cache privata. L’accesso non prevede sblocco, pulizia,
+ripristino o riparazione. Se il disco è assente, occupato o non riconosciuto,
+risolvere la causa senza forzare la lettura. In caso di `locked` verificare
+il proprietario e l’età del lock. Per una diagnosi senza contenuti privati usare
+
+```bash
+systemctl show t7-restic-progress.socket t7-restic-inspect.socket -p ActiveState -p NConnections
+systemctl list-units 't7-restic-inspect@*.service' --all --no-pager
+```
+
+Per revocare solo questo accesso, attendere che le verifiche siano terminate,
+poi eseguire dal checkout della versione installata
+
+```bash
+sudo /usr/bin/python3 -ISB scripts/t7-inspection-setup remove
+```
+
+La revoca preserva il backup e il T7. Per aggiornare il programma di ispezione
+rimuovere prima la versione installata e installare la nuova dopo la verifica.
+
 ## Elencare snapshot e statistiche
 
 Avviare un comando transiente che riceve la credenziale senza mostrarla:

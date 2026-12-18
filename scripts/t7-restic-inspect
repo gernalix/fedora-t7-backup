@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -I
+"""Fixed local inspection endpoints. Never read a request body or a caller path."""
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+RUN = Path("/run")
+STATE = Path("/var/lib/t7-restic-backup")
+BACKUP = Path("/usr/local/libexec/t7-restic-backup")
+LOCKS = (RUN / "t7-restic-connect.lock", RUN / "lock/t7-restic-backup.lock")
+ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C", "GOMAXPROCS": "4"}
+ENDPOINTS = {
+    "/run/t7-restic-progress.sock": "progress",
+    "/run/t7-restic-copies.sock": "copies",
+    "/run/t7-restic-history.sock": "history",
+    "/run/t7-restic-structure.sock": "structure",
+}
+
+
+class Refused(Exception):
+    """Only fixed local error codes can go to the peer."""
+
+
+def require(condition, code):
+    if not condition:
+        raise Refused(code)
+
+
+def number(n):
+    return type(n) is int and 0 <= n < 2**63
+
+
+def protected(path, limit, *, tail=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                and not (st.st_mode & 0o077), "permissions")
+        if tail:
+            require(time.time() - 15 <= st.st_mtime <= time.time() + 1, "stale")
+            stream.seek(max(0, st.st_size - limit))
+        else:
+            require(st.st_size <= limit, "size")
+        return stream.read(limit), st.st_mtime
+
+
+def progress():
+    # Keep raw JSON (paths, error messages, file lists) entirely in this process.
+    result = {}
+    try:
+        raw, updated = protected(STATE / "last-backup.json", 4096)
+        last = json.loads(raw)
+        if isinstance(last, dict) and re.fullmatch("[0-9a-f]{64}", str(last.get("snapshot_id"))):
+            result["last"] = {"saved": int(updated), "snapshot": last["snapshot_id"][:8],
+                              **{k: last[k] for k in ("bytes_processed", "files_processed",
+                                                     "data_added_packed") if number(last.get(k))}}
+    except (OSError, ValueError, Refused, RecursionError):
+        pass
+    try:
+        raw, _ = protected(STATE / "maintenance.state", 512)
+        result["maintenance"] = {k: int(v) for k, v in re.findall(
+            r"^(last_light|last_full|last_prune)=([0-9]{1,11})$", raw.decode("ascii"), re.M)}
+    except (OSError, ValueError, Refused):
+        pass
+    for path in RUN.glob("t7-restic-backup-result.??????.json"):
+        try:
+            raw, updated = protected(path, 131072, tail=True)
+        except (OSError, Refused):
+            continue
+        for line in reversed(raw.splitlines()):
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get("message_type") != "status":
+                continue
+            done, total = row.get("bytes_done"), row.get("total_bytes")
+            eta = row.get("seconds_remaining")
+            if number(done) and number(total) and 0 <= done <= total and total:
+                if updated > result.get("progress", {}).get("updated", 0):
+                    result["progress"] = {"updated": updated, "bytes_done": done,
+                                          "total_bytes": total,
+                                          "seconds_remaining": eta if number(eta) else None}
+                break
+    return result
+
+
+def output(*args):
+    return subprocess.check_output(args, timeout=20, text=True, env=ENV,
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).strip()
+
+
+@contextlib.contextmanager
+def locked():
+    with contextlib.ExitStack() as stack:
+        for path in LOCKS:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                raise Refused("no_locks") from None
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                    and not st.st_mode & 0o022, "permissions")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused("busy") from None
+        state = output("/usr/bin/systemctl", "show", "t7-restic-backup.service",
+                       "-p", "ActiveState", "--value")
+        require(state == "inactive", "busy")
+        yield
+
+
+def config():
+    st = BACKUP.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, "config")
+    # Read the installed identity as data. Do not source or execute the backup.
+    cfg = dict(re.findall(r"^readonly (T7_\w+)=(\S+)$", BACKUP.read_text(), re.M))
+    serial = cfg["T7_SERIAL"]
+    require(re.fullmatch(r"[A-Z0-9]+", serial) and cfg["T7_LABEL"] == "T7_BACKUP"
+            and re.fullmatch(r"[0-9a-f-]{36}", cfg["T7_UUID"]), "config")
+    disk = "/dev/disk/by-id/usb-Samsung_PSSD_T7_Shield_" + serial + "-0:0"
+    require(cfg["T7_DISK_BY_ID"] == disk and cfg["T7_PART_BY_ID"] == disk + "-part1", "config")
+    return cfg
+
+
+def identity(cfg):
+    try:
+        disk, part = (Path(cfg[k]).resolve(strict=True) for k in ("T7_DISK_BY_ID", "T7_PART_BY_ID"))
+    except FileNotFoundError:
+        raise Refused("absent") from None
+    disk_sys = Path("/sys/class/block", disk.name)
+    part_sys = Path("/sys/class/block", part.name)
+    require(stat.S_ISBLK(disk.stat().st_mode) and stat.S_ISBLK(part.stat().st_mode)
+            and part_sys.resolve(strict=True).parent == disk_sys.resolve(strict=True)
+            and (part_sys / "partition").read_text().strip() == "1"
+            and Path("/dev/disk/by-uuid", cfg["T7_UUID"]).resolve(strict=True) == part
+            and Path("/dev/disk/by-label", cfg["T7_LABEL"]).resolve(strict=True) == part, "identity")
+    seq = (disk_sys / "diskseq").read_text().strip()
+    props = output("/usr/bin/udevadm", "info", "-q", "property", "-n", str(disk)).splitlines()
+    require(seq.isdigit() and "ID_BUS=usb" in props and "ID_SERIAL_SHORT=" + cfg["T7_SERIAL"] in props
+            and any(v in props for v in ("ID_MODEL=PSSD_T7_Shield", "ID_MODEL=Samsung_PSSD_T7_Shield")),
+            "identity")
+    return part.stat().st_rdev, seq
+
+
+def unmounted(device):
+    major_minor = f"{os.major(device)}:{os.minor(device)}"
+    for row in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = row.split()
+        require(fields[2] != major_minor and fields[4] != "/mnt/T7_BACKUP", "busy")
+
+
+def check_superblock(cfg):
+    props = output("/usr/bin/blkid", "-p", "-o", "export", cfg["T7_PART_BY_ID"]).splitlines()
+    require("TYPE=ext4" in props and "UUID=" + cfg["T7_UUID"] in props
+            and "LABEL=" + cfg["T7_LABEL"] in props, "identity")
+
+
+@contextlib.contextmanager
+def mounted(target, *args):
+    output("/usr/bin/mount", "-i", "-n", *args, str(target))
+    try:
+        require(target.is_mount(), "mount")
+        yield
+    finally:
+        try:
+            output("/usr/bin/umount", "-i", "-n", str(target))
+            require(not target.is_mount(), "unmount")
+        except (OSError, subprocess.SubprocessError):
+            raise Refused("unmount") from None
+
+
+def require_repo(repo, dev):
+    # Reject links and cross-device entries even on a previously trusted disk.
+    require(repo.resolve(strict=True) == repo and repo.stat().st_dev == dev and repo.is_dir(), "repo")
+    for name in ("config", "keys", "index", "snapshots", "data", "locks"):
+        path = repo / name
+        require(not path.is_symlink() and (path.is_file() if name == "config" else path.is_dir())
+                and path.stat().st_dev == dev, "repo")
+        if name == "config":
+            continue
+        for entry in path.iterdir():
+            st = entry.lstat()
+            require(st.st_dev == dev and not entry.is_symlink(), "repo")
+            if name == "data" and stat.S_ISDIR(st.st_mode):
+                for child in entry.iterdir():
+                    child_st = child.lstat()
+                    require(stat.S_ISREG(child_st.st_mode) and child_st.st_dev == dev, "repo")
+            else:
+                require(stat.S_ISREG(st.st_mode), "repo")
+
+
+@contextlib.contextmanager
+def temporary_locks(repo, local):
+    # Keep every existing encrypted lock visible to Restic. Only its lock
+    # directory can change, on a separate filesystem in this namespace.
+    locks = repo / "locks"
+    require(os.statvfs(locks).f_flag & os.ST_RDONLY and local.stat().st_dev != locks.stat().st_dev,
+            "mount")
+    for i, entry in enumerate(locks.iterdir()):
+        require(i < 100 and re.fullmatch("[0-9a-f]{64}", entry.name)
+                and stat.S_ISREG(entry.lstat().st_mode) and entry.stat().st_size <= 65536, "locked")
+        (local / entry.name).write_bytes(entry.read_bytes())
+    with mounted(locks, "--bind", str(local)):
+        require(locks.samefile(local) and os.statvfs(repo).f_flag & os.ST_RDONLY
+                and not (os.statvfs(locks).f_flag & os.ST_RDONLY), "mount")
+        yield
+
+
+def restic(mode, view, cache, credential):
+    require(mode in ("history", "copies", "structure"), "operation")
+    action = "check" if mode == "structure" else "snapshots"
+    # No mount capability (or other capability) reaches the repository parser.
+    args = ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+            "--ambient-caps=-all", "/usr/bin/restic", "--password-file", str(credential),
+            "--cache-dir", str(cache), "--repo", str(view), action, "--json"]
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=ENV, timeout=720)
+    if result.returncode == 11:
+        raise Refused("locked")
+    if result.returncode == 12:
+        raise Refused("credential")
+    if action == "check":
+        for line in reversed(result.stdout.splitlines()):
+            obj = json.loads(line)
+            if isinstance(obj, dict) and obj.get("message_type") == "summary":
+                errors = obj.get("num_errors")
+                require(number(errors) and (result.returncode == 0 or errors > 0), "restic")
+                return {"structure_ok": not errors and result.returncode == 0, "errors": errors}
+        raise Refused("restic")
+    require(result.returncode == 0, "restic")
+    rows = json.loads(result.stdout)
+    require(isinstance(rows, list) and 0 < len(rows) <= 10000, "snapshots")
+    dates = []
+    for row in rows:
+        require(isinstance(row, dict) and re.fullmatch("[0-9a-f]{64}", row["id"]), "snapshots")
+        dates.append(datetime.datetime.fromisoformat(row["time"]).date().isoformat())
+    dates.sort()
+    return {"count": len(dates), "first": dates[0], "dates": dates[-50:]}
+
+
+def inspect(mode):
+    require(mode in ("history", "copies", "structure"), "operation")
+    # PrivateMounts plus an additional, explicitly private mount namespace.
+    # No need for CAP_SYS_PTRACE to inspect the system manager's namespace.
+    os.unshare(os.CLONE_NEWNS)
+    output("/usr/bin/mount", "-i", "-n", "--make-rprivate", "/")
+    require(os.statvfs("/").f_flag & os.ST_RDONLY and
+            output("/usr/bin/findmnt", "-nro", "PROPAGATION", "-T", "/tmp") == "private",
+            "namespace")
+    cred = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "restic-password"
+    require(cred.is_file() and not cred.is_symlink() and cred.stat().st_size, "credential")
+    with locked():
+        cfg = config()
+        identifier = identity(cfg)
+        dev = identifier[0]
+        unmounted(dev)
+        check_superblock(cfg)
+        require(identity(cfg) == identifier, "identity")
+        # PrivateTmp owns cleanup after namespace teardown. Never recursively
+        # remove anything under a mount, including on an unmount failure.
+        base = Path(tempfile.mkdtemp(dir="/tmp", prefix="t7-inspect-"))
+        volume, local, cache = [base / n for n in ("volume", "locks", "cache")]
+        for d in (volume, local, cache):
+            d.mkdir(mode=0o700)
+        with mounted(volume, "-t", "ext4", "-o", "ro,noload,nodev,nosuid,noexec", cfg["T7_PART_BY_ID"]):
+            fs = os.statvfs(volume)
+            require(fs.f_flag & os.ST_RDONLY and volume.stat().st_dev == dev
+                    and dev != Path("/").stat().st_dev and identity(cfg) == identifier, "mount")
+            repo = volume / ("restic-fedora-corrupt-20261103" if mode == "history" else "restic-fedora")
+            require_repo(repo, dev)
+            with temporary_locks(repo, local):
+                result = restic(mode, repo, cache, cred)
+            require(identity(cfg) == identifier and os.statvfs(repo).f_flag & os.ST_RDONLY, "identity")
+            result.update(free_bytes=fs.f_bavail * fs.f_frsize, read_only=True)
+        unmounted(dev)
+        require(identity(cfg) == identifier, "identity")
+    return dict(result, unmounted=True)
+
+
+def handle(peer, service):
+    # The kernel-selected endpoint is the entire request. No bytes from the
+    # caller are parsed. A passed file descriptor or environment cannot select
+    # a command, repository, credential, mountpoint, or file.
+    _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == pwd.getpwnam("daniele").pw_uid and uid != 0, "account")
+    mode = ENDPOINTS.get(peer.getsockname())
+    require(mode and service == ("progress" if mode == "progress" else "inspect"), "operation")
+    result = progress() if mode == "progress" else inspect(mode)
+    return dict(result, mode=mode, ok=True)
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ("inspect", "progress"):
+        return 77
+    os.umask(0o077)
+    with socket.socket(fileno=0) as peer:
+        peer.settimeout(3)
+        try:
+            result = handle(peer, sys.argv[1])
+        except Refused as exc:
+            result = {"ok": False, "error": exc.args[0]}
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "error": "timeout"}
+        except subprocess.CalledProcessError as exc:
+            result = {"ok": False, "error": "command", "step": Path(exc.cmd[0]).name,
+                      "exit": exc.returncode}
+        except OSError as exc:
+            result = {"ok": False, "error": "system", "errno": exc.errno}
+        except Exception:
+            result = {"ok": False, "error": "unavailable"}
+        peer.sendall(json.dumps(result, allow_nan=False).encode("ascii") + b"\n")
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

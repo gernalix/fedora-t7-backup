@@ -2,15 +2,23 @@
 set -Eeuo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+expect_no_matches() {
+    local code=0
+    rg "$@" || code=$?
+    [[ $code == 1 ]]
+}
+
 bash -n "$ROOT/scripts/t7-restic-backup" "$ROOT/scripts/t7-restic-lifecycle" \
     "$ROOT/scripts/t7-restic-reminder" "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" \
     "$ROOT/scripts/register-incident.sh" "$ROOT/scripts/t7-udev-verify" "$ROOT/tests/simulate-absent.sh"
 PYTHONPYCACHEPREFIX=/tmp/activity-684219-pycache python3 -m py_compile \
-    "$ROOT/scripts/t7-restic-metrics" "$ROOT/scripts/t7-restic-notify" "$ROOT/tests/test_behavior.py"
+    "$ROOT/scripts/t7-restic-metrics" "$ROOT/scripts/t7-restic-notify" "$ROOT/tests/test_behavior.py" \
+    "$ROOT/scripts/t7-restic-inspect" "$ROOT/scripts/t7-dashboard" "$ROOT/scripts/t7-inspection-setup"
 # Check repository units without inheriting host overrides or running generators.
-verify_output=$(SYSTEMD_UNIT_PATH="$ROOT/systemd:/usr/lib/systemd/system" \
+verify_output=$(SYSTEMD_UNIT_PATH="$ROOT/systemd/inspect:$ROOT/systemd:/usr/lib/systemd/system" \
     systemd-analyze verify --generators=no --recursive-errors=no \
-    "$ROOT/systemd/"*.service "$ROOT/systemd/"*.timer 2>&1 || true)
+    "$ROOT/systemd/"*.service "$ROOT/systemd/"*.timer "$ROOT/systemd/inspect/"*.service \
+    "$ROOT/systemd/inspect/"*.socket 2>&1 || true)
 unexpected=$(sed -E '\#Command /usr/local/libexec/(t7-restic-[^ ]+|fedora-t7-vault-prepare) is not executable: No such file or directory#d' <<<"$verify_output")
 [[ -z $unexpected ]] || { printf '%s\n' "$unexpected" >&2; exit 1; }
 if rg -n -i '(^|[^A-Z_])password\s*=\s*\S+|(^|[^A-Z_])token\s*=\s*\S+|gho_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+' "$ROOT" \
@@ -27,9 +35,9 @@ rg -Fq 'LoadCredential=restic-password:/run/bitwarden-fedora-t7/restic_password'
     "$ROOT/systemd/t7-restic-backup.service"
 rg -Fq 'Requires=t7-restic-vault-prepare.service' "$ROOT/systemd/t7-restic-backup.service"
 rg -Fq 'After=t7-restic-vault-prepare.service' "$ROOT/systemd/t7-restic-backup.service"
-! rg -q 'openssl rand|LoadCredentialEncrypted=' "$ROOT/scripts/install.sh" \
+expect_no_matches -q 'openssl rand|LoadCredentialEncrypted=' "$ROOT/scripts/install.sh" \
     "$ROOT/systemd/t7-restic-backup.service"
-! rg -Fq '/home/daniele/.config/telegram-notify/telegram-notify.env' \
+expect_no_matches -Fq '/home/daniele/.config/telegram-notify/telegram-notify.env' \
     "$ROOT/scripts/t7-restic-lifecycle" "$ROOT/systemd/t7-restic-reminder.service"
 rg -Fq '/home/daniele/.config/codex/secrets/telegram.env' \
     "$ROOT/scripts/t7-restic-lifecycle" "$ROOT/systemd/t7-restic-reminder.service"
@@ -39,7 +47,7 @@ rg -Fq 'telegram_send=failed' "$ROOT/scripts/t7-restic-notify"
 rg -Fq 'notification_attempt=success' "$ROOT/scripts/t7-restic-lifecycle"
 rg -Fq 'flush-queue' "$ROOT/scripts/t7-restic-notify" "$ROOT/systemd/t7-restic-notify-retry.service"
 rg -Fq 'trigger_executed=no' "$ROOT/scripts/t7-udev-verify"
-! rg -Fq 'udevadm trigger --action=change' "$ROOT/scripts/install.sh"
+expect_no_matches -Fq 'udevadm trigger --action=change' "$ROOT/scripts/install.sh"
 rg -Fq 'systemctl enable --now t7-restic-notify-retry.timer' "$ROOT/scripts/install.sh"
 rg -Fq 'options usb-storage quirks=04e8:61fb:u' "$ROOT/config/t7-usb-storage.conf"
 rg -Fq 'w- /sys/module/usb_storage/parameters/quirks - - - - 04e8:61fb:u' "$ROOT/config/t7-usb-storage-tmpfiles.conf"
