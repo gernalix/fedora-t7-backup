@@ -25,7 +25,9 @@ architecture:
     existing notification adapter resolves selected 1Password fields and persists a safe retry
     queue. The installer carries both persistent modprobe and sysfs tmpfiles configuration for
     the supported USB storage device. The backup path still gates access and unmounts after
-    use.
+    use. The optional fixed Unix-socket inspection and progress services support
+    a read-only dashboard. Weekly prune compares snapshot identities and checks
+    changed indexes; only regenerable scoped Android intermediates are excluded.
   entrypoints:
   - scripts/t7-restic-lifecycle
   - scripts/t7-restic-backup
@@ -218,7 +220,7 @@ references:
   megavault: /home/daniele/MegaVault/megavault.sqlite
   c2: Historical-only reference; no lifecycle writes or dispatch.
 freshness:
-  reviewed_commit: cd77bc3626aa18147bf9f5dbd67fb00baa8d3733
+  reviewed_commit: 9177b668896aa1ce7e556142c5d5b61ea2b2a120
   watch_paths:
   - scripts
   - systemd
