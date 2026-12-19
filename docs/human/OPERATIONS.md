@@ -143,7 +143,7 @@ avvia il programma protetto da root soltanto su connessione a socket Unix
 `root:daniele 0660`. L’identità del chiamante proviene dal kernel.
 L’operazione è determinata dal socket e il programma non legge comandi o
 percorsi dal chiamante. Il servizio di avanzamento non ha capacità aggiuntive
-né credenziali. Il servizio di ispezione usa il preparatore Bitwarden Fedora
+né credenziali. Il servizio di ispezione usa il preparatore 1Password Fedora
 già configurato per `FEDORA_T7_BACKUP_PASSWORD` e `LoadCredential` a ogni
 avvio. Non restituisce password, elenco dei file, errori grezzi o contenuti.
 
@@ -198,12 +198,13 @@ dopo l'esercitazione.
 ## Disaster recovery Fedora
 
 1. Da un secondo computer recuperare questo runbook e la credenziale Restic
-   tramite un accesso autorizzato a `FEDORA_T7_BACKUP_PASSWORD` in Bitwarden
-   Secrets Manager. Decodificare il campo `PASSWORD_BASE64` in un file root
-   `0600` su tmpfs usando il [runtime Bitwarden Fedora](https://github.com/gernalix/bitwarden-runtime/blob/main/docs/WORKFLOWS.md).
+   tramite un accesso autorizzato a `FEDORA_T7_BACKUP_PASSWORD` in 1Password.
+   Recuperare il campo `PASSWORD_BASE64` con il lettore autorizzato descritto nel
+   [runtime 1Password](https://github.com/gernalix/1password-workflows/blob/main/docs/READER.md)
+   e decodificarlo in un file root `0600` su tmpfs senza esporre il valore.
    In assenza di Internet,
    serve una copia protetta della stessa credenziale già verificata fuori dal
-   ThinkPad. Il cache cifrato locale richiede anche il suo materiale host.
+   ThinkPad. La copia cifrata locale di emergenza richiede anche il suo materiale host.
 2. Avviare Fedora da supporto di recupero o su un nuovo disco. Installare
    Restic, SQLite e gli strumenti ext4. Rimandare l'installazione delle regole
    udev e del job T7 fino alla fine del recupero. Non formattare il T7.
