@@ -9,7 +9,7 @@ Il dispositivo si chiama semplicemente **T7** nel contesto operativo. Fedora lo 
 mai essere usato come destinazione.
 
 Il repository `/mnt/T7_BACKUP/restic-fedora` è cifrato da Restic. La password è
-custodita in Bitwarden e materializzata nel file effimero
+custodita in 1Password e materializzata nel file effimero
 `/run/bitwarden-fedora-t7/restic_password`
 (`root:root 0600`) e consegnata da systemd al servizio tramite una
 credenziale privata in RAM. Il job rifiuta
@@ -271,23 +271,22 @@ solo T7 preservare il disco interno e verificare eventuali altre copie prima
 di configurare un nuovo supporto. Per il recupero dei dati su Oracle consultare
 il runbook del servizio Oracle, perché ha destinazioni e credenziali distinte.
 
-## Custodia Bitwarden e recupero offline
+## Custodia 1Password e recupero offline
 
-La fonte canonica è `FEDORA_T7_BACKUP_PASSWORD` nel progetto Fedora di Secrets
-Manager, campo `PASSWORD_BASE64` con i byte originali. Il runtime Fedora root
-conserva il token macchina già autorizzato in custodia cifrata sotto
-`/etc/bws-fedora`; non dipende dal portachiavi grafico. Il preparatore
-`t7-restic-vault-prepare.service` termina prima che il backup riceva il file con
-`LoadCredential`. La directory in `/run` è root 0700 e il file root 0600.
-Non avviare il backup come prova del solo collegamento alle credenziali.
+Il preparatore `/usr/local/sbin/op-t7-prepare` legge il solo campo
+`PASSWORD_BASE64` di `FEDORA_T7_BACKUP_PASSWORD` tramite il lettore 1Password
+di sistema. Verifica prima che la custodia di emergenza sia stata preparata
+e riletta con la procedura del runtime comune. L'unità
+`t7-restic-vault-prepare.service` termina prima di `LoadCredential`.
+Il percorso effimero esistente resta stabile, directory root 0700 e file
+root 0600. Il nome storico della cartella non richiede software Bitwarden.
+Non avviare il backup per provare il collegamento.
 
-Ogni avvio prepara la credenziale corrente. Solo un errore di trasporto
-riconosciuto permette la cache cifrata per il backup, con un avviso esplicito e
-la data dell'ultimo recupero. Errori di autorizzazione, ambito o TLS bloccano
-l'operazione. La cache è sotto `/etc/bws-fedora/offline-backup/`; preservare la
-chiave host e le copie di ripristino protette. Il rinnovo tramite
-`fedora-store-token.py` aggiorna anche il runtime root prima di sostituire il
-token desktop; non emette né revoca token presso Bitwarden.
+Solo l'assenza di rete accertata consente di usare la copia cifrata di
+emergenza sotto `/etc/onepassword-consumers`. Verificare la data indicata
+nell'avviso. Errori di autorizzazione, profilo, quota, certificato o tempo
+scaduto bloccano l'operazione. Conservare separatamente il materiale di
+recupero originale. Il cambio di gestore non ruota la chiave Restic.
 
 Prima dei comandi transitori mostrati sopra, preparare il file con
 `sudo systemctl start t7-restic-vault-prepare.service`. Prima di accedere al
@@ -297,7 +296,7 @@ sul ciclo ordinario e il recupero esterno non sono completati.
 
 Le tre unit di backup, reminder e retry impostano
 `T7_TELEGRAM_REFERENCE=FEDORA_TELEGRAM_ENV`. Il notifier risolve ogni invio
-tramite `/usr/local/sbin/bws-fedora-credential`, richiedendo soltanto token e
+tramite `/usr/local/sbin/op-runtime-read`, richiedendo soltanto token e
 destinazione noisy. Il runtime seleziona il token canonico condiviso nel vault.
 Quando il riferimento è impostato, non viene usato il file Telegram legacy né
 un token ereditato come ripiego. Un errore vault entra nella coda di retry già

@@ -11,12 +11,12 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 command -v restic >/dev/null || { printf 'activity=%s ERROR restic is not installed\n' "$ACTIVITY_ID" >&2; exit 1; }
-[[ -x /usr/local/libexec/fedora-t7-vault-prepare ]] || {
-    printf 'activity=%s ERROR configure the Fedora root Bitwarden runtime first\n' "$ACTIVITY_ID" >&2
+[[ -x /usr/local/sbin/op-t7-prepare ]] || {
+    printf 'activity=%s ERROR configure the Fedora root 1Password runtime first\n' "$ACTIVITY_ID" >&2
     exit 1
 }
-/usr/local/libexec/fedora-t7-vault-prepare
-[[ -x /usr/local/sbin/bws-fedora-credential ]] || {
+/usr/local/sbin/op-t7-prepare
+[[ -x /usr/local/sbin/op-runtime-read ]] || {
     printf 'activity=%s ERROR configure the Fedora root notification credential reader first\n' "$ACTIVITY_ID" >&2
     exit 1
 }

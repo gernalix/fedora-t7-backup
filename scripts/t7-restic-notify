@@ -123,29 +123,41 @@ def load_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def unique_credential_fields(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("duplicate credential field")
+        values[key] = value
+    return values
+
+
 def configure_telegram() -> str:
     reference = os.getenv("T7_TELEGRAM_REFERENCE", "")
     if reference:
         if reference != "FEDORA_TELEGRAM_ENV":
             raise ConfigError("unsupported T7 Telegram vault reference")
-        environment = dict(os.environ)
-        for name in ("BWS_ACCESS_TOKEN", "RUST_LOG", "RUST_BACKTRACE", TOKEN_ENV, CHAT_ENV, GENERIC_TOKEN_ENV):
-            environment.pop(name, None)
+        environment = {"HOME": "/root", "PATH": "/usr/local/bin:/usr/bin:/bin",
+                       "LANG": "C.UTF-8", "USER": "root", "LOGNAME": "root"}
         try:
             fetched = subprocess.run(
-                ["/usr/local/sbin/bws-fedora-credential", "--ref", reference,
-                 "--var", TOKEN_ENV, "--var", CHAT_ENV, "--", "/usr/bin/python3", "-c",
-                 "import json,os;print(json.dumps({k:os.environ[k] for k in " + repr((TOKEN_ENV, CHAT_ENV)) + "}))"],
-                capture_output=True, text=True, env=environment, timeout=100, check=False,
+                ["/usr/local/sbin/op-runtime-read", "--ref", reference,
+                 "--field", TOKEN_ENV, "--field", CHAT_ENV],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, env=environment, timeout=45, close_fds=True, check=False,
             )
-            if fetched.returncode:
+            if fetched.returncode or not 0 < len(fetched.stdout) <= 65536:
                 raise ValueError("vault unavailable")
-            values = json.loads(fetched.stdout)
+            values = json.loads(fetched.stdout, object_pairs_hook=unique_credential_fields)
+            if (not isinstance(values, dict) or set(values) != {TOKEN_ENV, CHAT_ENV}
+                    or any(not isinstance(v, str) or not v.strip()
+                           or any(c in v for c in ("\r", "\n", "\0")) for v in values.values())):
+                raise ValueError("invalid credential fields")
             bot_secret, chat_id = values[TOKEN_ENV].strip(), values[CHAT_ENV].strip()
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             # send_record retains the existing queue/retry behavior. Raw vault
             # diagnostics never become notification text or durable queue data.
-            raise ConfigError("T7 Telegram Bitwarden credential unavailable") from None
+            raise ConfigError("T7 Telegram 1Password credential unavailable") from None
     else:
         config_path = Path(os.getenv(CONFIG_ENV, "~/.config/codex/secrets/telegram.env")).expanduser()
         values = load_env_file(config_path)

@@ -19,10 +19,10 @@ repository:
     repo-task worktrees and integrate through the guarded single-writer lane.
 architecture:
   summary: >-
-    The systemd backup requires a successful ordered Bitwarden file-preparation unit before
+    The systemd backup requires a successful ordered 1Password file-preparation unit before
     LoadCredential. The lifecycle validates the expected external filesystem, performs backup
     and maintenance with bounded failure-classified Restic retries, syncs and unmounts; the
-    existing notification adapter resolves selected Bitwarden fields and persists a safe retry
+    existing notification adapter resolves selected 1Password fields and persists a safe retry
     queue. The installer carries both persistent modprobe and sysfs tmpfiles configuration for
     the supported USB storage device. The backup path still gates access and unmounts after
     use.
@@ -50,7 +50,7 @@ dependencies:
 - name: telegram_notify
   purpose: Shared notification transport; this project does not implement a separate
     Telegram API client.
-- name: Fedora Bitwarden root runtime
+- name: Fedora 1Password root runtime
   purpose: An ordered oneshot preparer decodes only the Restic field to /run with
     root-only permissions before consumer LoadCredential; notification adapters retrieve
     selected fields without plaintext fallback or argument exposure. Active processes

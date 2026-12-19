@@ -1,5 +1,5 @@
 [Unit]
-Description=Prepare the Fedora T7 Restic credential from Bitwarden
+Description=Prepare the Fedora T7 Restic credential from 1Password
 Wants=network-online.target
 After=network-online.target
 Before=t7-restic-backup.service
@@ -8,4 +8,4 @@ Before=t7-restic-backup.service
 Type=oneshot
 UMask=0077
 LimitCORE=0
-ExecStart=/usr/local/libexec/fedora-t7-vault-prepare
+ExecStart=/usr/local/sbin/op-t7-prepare

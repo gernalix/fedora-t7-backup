@@ -14,12 +14,23 @@ bash -n "$ROOT/scripts/t7-restic-backup" "$ROOT/scripts/t7-restic-lifecycle" \
 PYTHONPYCACHEPREFIX=/tmp/activity-684219-pycache python3 -m py_compile \
     "$ROOT/scripts/t7-restic-metrics" "$ROOT/scripts/t7-restic-notify" "$ROOT/tests/test_behavior.py" \
     "$ROOT/scripts/t7-restic-inspect" "$ROOT/scripts/t7-dashboard" "$ROOT/scripts/t7-inspection-setup"
-# Check repository units without inheriting host overrides or running generators.
-verify_output=$(SYSTEMD_UNIT_PATH="$ROOT/systemd/inspect:$ROOT/systemd:/usr/lib/systemd/system" \
+# The installed preparer is root-only. Check its exact command separately,
+# then use an inert executable for unprivileged unit syntax verification.
+unit_fixture=$(mktemp -d)
+trap 'rm -f -- "$unit_fixture/t7-restic-vault-prepare.service"; rmdir -- "$unit_fixture"' EXIT
+[[ $(grep -c '^ExecStart=' "$ROOT/systemd/t7-restic-vault-prepare.service") == 1 ]]
+grep -Fxq 'ExecStart=/usr/local/sbin/op-t7-prepare' "$ROOT/systemd/t7-restic-vault-prepare.service"
+sed 's|^ExecStart=/usr/local/sbin/op-t7-prepare$|ExecStart=/usr/bin/false|' \
+    "$ROOT/systemd/t7-restic-vault-prepare.service" > "$unit_fixture/t7-restic-vault-prepare.service"
+units=()
+for unit in "$ROOT/systemd/"*.service; do
+    [[ ${unit##*/} == t7-restic-vault-prepare.service ]] || units+=("$unit")
+done
+verify_output=$(SYSTEMD_UNIT_PATH="$unit_fixture:$ROOT/systemd/inspect:$ROOT/systemd:/usr/lib/systemd/system" \
     systemd-analyze verify --generators=no --recursive-errors=no \
-    "$ROOT/systemd/"*.service "$ROOT/systemd/"*.timer "$ROOT/systemd/inspect/"*.service \
+    "$unit_fixture/t7-restic-vault-prepare.service" "${units[@]}" "$ROOT/systemd/"*.timer "$ROOT/systemd/inspect/"*.service \
     "$ROOT/systemd/inspect/"*.socket 2>&1 || true)
-unexpected=$(sed -E '\#Command /usr/local/libexec/(t7-restic-[^ ]+|fedora-t7-vault-prepare) is not executable: No such file or directory#d' <<<"$verify_output")
+unexpected=$(sed -E '\#Command /usr/local/libexec/t7-restic-[^ ]+ is not executable: No such file or directory#d' <<<"$verify_output")
 [[ -z $unexpected ]] || { printf '%s\n' "$unexpected" >&2; exit 1; }
 if rg -n -i '(^|[^A-Z_])password\s*=\s*\S+|(^|[^A-Z_])token\s*=\s*\S+|gho_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+' "$ROOT" \
     --glob '!tests/static.sh' --glob '!tests/test_behavior.py' --glob '!docs/human/OPERATIONS.md'; then
@@ -33,6 +44,7 @@ rg -q 'TEST CONTROLLATO' "$ROOT/scripts/t7-restic-notify"
 rg -q 'T7_TEST_FAIL_PHASE' "$ROOT/scripts/t7-restic-lifecycle"
 rg -Fq 'LoadCredential=restic-password:/run/bitwarden-fedora-t7/restic_password' \
     "$ROOT/systemd/t7-restic-backup.service"
+rg -Fq '/usr/local/sbin/op-runtime-read' "$ROOT/scripts/t7-restic-notify"
 rg -Fq 'Requires=t7-restic-vault-prepare.service' "$ROOT/systemd/t7-restic-backup.service"
 rg -Fq 'After=t7-restic-vault-prepare.service' "$ROOT/systemd/t7-restic-backup.service"
 expect_no_matches -q 'openssl rand|LoadCredentialEncrypted=' "$ROOT/scripts/install.sh" \

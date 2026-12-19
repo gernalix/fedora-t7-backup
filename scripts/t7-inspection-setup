@@ -87,7 +87,7 @@ def install(data):
     gid = verify_account()
     for path in (SYSTEM, HELPER.parent):
         trusted(path, True)
-    for path in (HELPER.parent / "t7-restic-backup", HELPER.parent / "fedora-t7-vault-prepare",
+    for path in (HELPER.parent / "t7-restic-backup", Path("/usr/local/sbin/op-t7-prepare"),
                  SYSTEM / "t7-restic-vault-prepare.service"):
         trusted(path)
     for path in data:
