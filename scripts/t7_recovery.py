@@ -1,5 +1,6 @@
 """Offline Fedora inventory and promotion. No mount, backup or service startup."""
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -372,8 +373,41 @@ def preflight(root, target, trees, mounts):
                     "database di destinazione con file transitori")
 
 
-def transfer(source, dest, *, verify=False):
-    if not verify and (not source.is_dir() or not command(
+def seed_from_image(source, image, dest):
+    """Pre-populate a new, private Btrfs tree with independent file clones.
+
+    Only consider names present in the snapshot. Never follow a symlink or
+    reuse an inode. rsync must checksum every candidate, even with equal times.
+    """
+    dest.mkdir(mode=0o700)
+    with os.scandir(source) as entries:
+        for entry in entries:
+            previous, new = image / entry.name, dest / entry.name
+            try:
+                before = previous.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(before.st_mode) and entry.is_dir(follow_symlinks=False):
+                seed_from_image(Path(entry.path), previous, new)
+            elif (stat.S_ISREG(before.st_mode) and entry.is_file(follow_symlinks=False)
+                  and before.st_size and before.st_size == entry.stat(follow_symlinks=False).st_size):
+                with os.fdopen(os.open(previous, os.O_RDONLY | os.O_NOFOLLOW), "rb") as old, \
+                        new.open("xb") as fresh:
+                    try:
+                        fcntl.ioctl(fresh.fileno(), fcntl.FICLONE, old.fileno())
+                    except OSError as error:
+                        # NOCOW files, for example, can reject a clone. Let
+                        # rsync copy them normally. Never hide disk I/O errors.
+                        if error.errno not in (errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL):
+                            raise
+                        new.unlink()
+
+
+def transfer(source, dest, *, verify=False, image=None):
+    if image is not None:
+        require(not verify and source.is_dir(), "copia iniziale non valida")
+        seed_from_image(source, plain(image, directory=True), dest)
+    elif not verify and (not source.is_dir() or not command(
             "find", str(source), "-xdev", "!", "-type", "d", "!", "-type", "f",
             "!", "-type", "l", "-printf", "special", "-quit")):
         # On Btrfs, share unchanged extents with staging where possible.
@@ -382,12 +416,15 @@ def transfer(source, dest, *, verify=False):
         return True
     args = ["rsync", "-aHAXS", "--one-file-system", "--numeric-ids", "--no-devices", "--no-specials"]
     if verify:
-        args += ["--dry-run", "--checksum", "--itemize-changes", "--out-format=%i"]
+        # Report unexpected paths on a retry as well. This is a dry run only.
+        args += ["--dry-run", "--delete", "--checksum", "--itemize-changes", "--out-format=%i"]
+    elif image is not None:
+        args += ["--checksum"]
     suffix = "/" if source.is_dir() else ""
     return not command(*args, "--", str(source) + suffix, str(dest) + suffix)
 
 
-def promote(source, dest, snap):
+def promote(source, dest, snap, *, after_image=False):
     # Stage on the destination filesystem. A failed transfer leaves the old
     # installation untouched. Never merge partial trees into an existing home.
     if not dest.parent.exists():
@@ -401,7 +438,11 @@ def promote(source, dest, snap):
             return "già verificato"
         raise Stop("trasferimento precedente da rivedere, conservata la copia di sicurezza")
     vault.mkdir(mode=0o700)
-    transfer(source, new)
+    image = None
+    if (after_image and source.is_dir() and dest.is_dir()
+            and command("findmnt", "-nro", "FSTYPE", "-T", str(dest)).strip() == "btrfs"):
+        image = dest
+    transfer(source, new, image=image)
     require(transfer(source, new, verify=True), "verifica rsync fallita")
     if os.path.lexists(dest):
         dest.rename(old)
@@ -455,7 +496,8 @@ def files(work, plan, args):
     else:
         relabel.touch(exist_ok=False)
     for count, (rel, source) in enumerate(trees.items(), 1):
-        report[str(rel)]["stato"] = promote(root / source, target / rel, plan["snapshot"])
+        report[str(rel)]["stato"] = promote(root / source, target / rel, plan["snapshot"],
+                                            after_image=bool(replacement))
         save(work / "trasferimento.json", report)
         print(f"Verificati {count}/{len(report)}", flush=True)
 

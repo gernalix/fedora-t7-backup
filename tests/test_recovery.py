@@ -1,5 +1,6 @@
 """Synthetic recovery kit tests. Never call the host disk, services or provider."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -368,6 +369,71 @@ class Tests(unittest.TestCase):
                 patch.object(Path, "rename", side_effect=[None, OSError("copy failed")]):
             with self.assertRaises(OSError):
                 R.promote(src, dst, "f" * 64)
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+    def test_clone_reuses_only_regular_files_and_rechecks_bytes(self):
+        source, image = self.base / "snapshot", self.base / "image"
+        outside = self.base / "unrelated"
+        for root, contents in ((source, "next"), (image, "past")):
+            put(root / "sub/notes", contents)
+            os.utime(root / "sub/notes", (1710000000, 1710000000))
+            put(root / "sub/unchanged", "same")
+            os.link(root / "sub/unchanged", root / "link")
+        put(outside / "notes", "risk")
+        put(image / "excluded", "old-only")
+        put(source / "other/notes", "safe")
+        (image / "other").symlink_to(outside, target_is_directory=True)
+        (source / "alias").symlink_to("sub/notes")
+        (image / "alias").symlink_to(outside / "notes")
+        os.mkfifo(image / "pipe")
+        put(source / "pipe", "data")
+        calls = []
+
+        def clone(new, op, old):
+            calls.append(os.fstat(old).st_ino)
+            os.write(new, os.read(old, 16))
+
+        with patch.object(R.fcntl, "ioctl", side_effect=clone):
+            fresh = self.base / "private"
+            R.transfer(source, fresh, image=image)
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn((outside / "notes").stat().st_ino, calls)
+        self.assertTrue(R.transfer(source, fresh, verify=True))
+        self.assertEqual((fresh / "sub/notes").read_text(), "next")
+        self.assertEqual((image / "sub/notes").read_text(), "past")
+        self.assertEqual((fresh / "alias").readlink(), Path("sub/notes"))
+        self.assertTrue((fresh / "link").samefile(fresh / "sub/unchanged"))
+        self.assertFalse((fresh / "link").samefile(image / "link"))
+        self.assertFalse((fresh / "excluded").exists())
+        self.assertEqual((image / "excluded").read_text(), "old-only")
+        self.assertEqual((outside / "notes").read_text(), "risk")
+        put(fresh / "unexpected", "preserve")
+        self.assertFalse(R.transfer(source, fresh, verify=True))
+        self.assertEqual((fresh / "unexpected").read_text(), "preserve")
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+    def test_nocow_falls_back_but_io_error_keeps_original(self):
+        source, image = self.base / "snapshot", self.base / "image"
+        put(source / "notes", "next")
+        put(image / "notes", "past")
+        run = R.command
+
+        def filesystem(cmd, *args, **kwargs):
+            if cmd == "findmnt":
+                return "btrfs\n"
+            return run(cmd, *args, **kwargs)
+
+        with patch.object(R, "command", side_effect=filesystem), \
+                patch.object(R.fcntl, "ioctl", side_effect=OSError(errno.EIO, "read error")):
+            with self.assertRaises(OSError):
+                R.promote(source, image, "d" * 64, after_image=True)
+        self.assertEqual((image / "notes").read_text(), "past")
+        with patch.object(R, "command", side_effect=filesystem), \
+                patch.object(R.fcntl, "ioctl", side_effect=OSError(errno.EOPNOTSUPP, "nocow")):
+            R.promote(source, image, "a" * 64, after_image=True)
+        self.assertEqual((image / "notes").read_text(), "next")
+        original = self.base / (".t7-" + "a" * 12 + "-image") / "originale"
+        self.assertEqual((original / "notes").read_text(), "past")
 
     def test_repository_locks_and_unmount_on_restic_failure(self):
         env = Mock()

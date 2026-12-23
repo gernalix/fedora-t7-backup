@@ -24,10 +24,12 @@ rapporti privati.
    ufficiale](https://www.clonezilla.org/downloads.php), con Fedora spenta
    e il T7 scollegato, scegli `device-image`, `local_dev` e `savedisk`.
    Identifica il disco interno e il supporto di salvataggio per modello,
-   seriale e capacità. Includi il disco intero con EFI e boot. Mantieni cifrata
-   l’immagine, in particolare se apri il volume LUKS. Se lo lasci chiuso,
-   riserva lo spazio per la copia integrale del volume con un margine.
-   Fai controllare l’immagine a fine salvataggio. Rinnovala dopo cambi importanti.
+   seriale e capacità. Includi il disco intero con EFI e boot. Per conservare
+   il contenitore LUKS lascialo chiuso e riserva lo spazio per l’intero
+   volume con un margine. Proteggi anche il resto dell’immagine. Conserva
+   separatamente l’eventuale passphrase aggiuntiva. Genera i checksum
+   dell’immagine se disponibili e lascia attivo il controllo finale.
+   Rinnova l’immagine dopo cambi importanti.
 3. Continua a usare il T7 per i dati più recenti. Scegli per il recupero una
    copia coerente con la data dell’immagine e precedente all’eventuale danno.
    Una prova di avvio su un disco di riserva è la verifica conclusiva.
@@ -152,11 +154,19 @@ Puoi ripetere `--home`, `--data` e `--unit`. Per recuperare solo alcuni
 componenti ometti `--standard`. Verifica i contenuti del vecchio sistema
 prima di rendere eseguibili programmi e servizi. Le directory selezionate
 vengono sostituite integralmente. Il kit conserva la versione precedente
-accanto a ciascuna destinazione in `.t7-ID-NOME/originale`. Copia prima in
-`nuovo`, sfrutta la condivisione dei blocchi quando possibile e confronta
-contenuti e metadati con rsync prima di spostare l’originale. Considera lo
-spazio per una seconda copia quando i filesystem non condividono i blocchi.
-I file speciali sono esclusi. La sostituzione avviene per componente.
+accanto a ciascuna destinazione in `.t7-ID-NOME/originale`. Prima prepara
+`nuovo` e confronta contenuti e metadati con rsync. I file speciali sono
+esclusi. La sostituzione avviene per componente.
+
+Su Btrfs, con `--after-image`, il kit prova a condividere i blocchi dei
+file invariati con la versione presente sul ricambio, anche se `WORK` si
+trova su un altro disco. Le due copie restano modificabili separatamente.
+Il confronto usa il contenuto anche quando dimensioni e date coincidono.
+Solo i percorsi presenti nello snapshot vengono trasferiti. Gli elementi
+esclusi dal backup T7 restano nella versione precedente. Serve comunque
+spazio per l’estrazione completa, i file diversi e quelli che il filesystem
+non può condividere. Una copia locale sullo stesso SSD non protegge da un
+guasto del disco.
 
 Se un trasferimento resta incompleto, leggi `trasferimento.json`, mantieni
 il sistema spento e conserva entrambe le versioni. Per tornare indietro
