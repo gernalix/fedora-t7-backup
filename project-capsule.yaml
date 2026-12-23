@@ -15,8 +15,11 @@ scope:
     outside repository code.
 repository:
   canonical_workdir: /home/daniele/projects/fedora-t7-backup
-  branch_policy: Canonical repository follows origin/main; make changes in isolated
-    repo-task worktrees and integrate through the guarded single-writer lane.
+  branch_policy: >-
+    Use isolated repo-task worktrees and the guarded single writer for origin/main.
+    For this public repository, use the standard GitHub-hosted CI test job for the
+    exact commit. Reuse a successful run or start CI manually when needed. These
+    checks use fixtures and leave the backup device and credentials untouched.
 architecture:
   summary: >-
     The systemd backup requires a successful ordered 1Password file-preparation unit before
@@ -229,6 +232,7 @@ references:
 freshness:
   reviewed_commit: ac3dc4b8b46e1733286c412f4a3696901a66ad8e
   watch_paths:
+  - .github/workflows
   - scripts
   - systemd
   - udev
@@ -248,7 +252,7 @@ validation_hooks:
   safe: true
 change_verification:
 - paths:
-  - .github/workflows/ci.yml
+  - .github/workflows/**
   - scripts/t7-recover
   - scripts/t7_recovery.py
   - scripts/make-recovery-kit
