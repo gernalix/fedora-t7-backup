@@ -1,0 +1,301 @@
+#!/usr/bin/python3 -ISB
+"""Recupera uno snapshot Fedora con Restic. Nessuna operazione senza sottocomando."""
+import argparse
+import contextlib
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import t7_recovery as recovery
+from t7_recovery import ENV, Stop, command, plain, read, require, save
+
+KEY = Path("/run/bitwarden-fedora-t7/restic_password")
+DIM = Path("/usr/local/bin/dim")
+
+
+def inspection():
+    # Reuse the reviewed device checks, never execute the backup lifecycle.
+    loader = importlib.machinery.SourceFileLoader("t7_inspect", str(HERE / "t7-restic-inspect"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    module.BACKUP = HERE / "t7-restic-backup"
+    return module
+
+
+def check_key():
+    require(KEY.exists(), "preparare la credenziale Restic in RAM come da guida")
+    st = plain(KEY).stat()
+    recovery.private(KEY.parent)
+    require(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o600
+            and st.st_nlink == 1 and 0 < st.st_size <= 65536
+            and command("findmnt", "-nro", "FSTYPE", "-T", str(KEY)).strip() == "tmpfs",
+            "credenziale non protetta")
+
+
+def resolve_disk(cfg):
+    # A clean recovery installation may not have DIM. Kernel identity is mandatory.
+    if DIM.exists():
+        result = json.loads(command(str(DIM), "resolve", "T7", "--json"))
+        require(result.get("status") == "CONNECTED"
+                and Path(result["device_path"]).samefile(cfg["T7_DISK_BY_ID"]),
+                "identità DIM non confermata")
+
+
+def check_ext4(part):
+    info = command("dumpe2fs", "-h", part)
+    require(re.search(r"^Filesystem state:\s+clean$", info, re.M)
+            and "needs_recovery" not in info, "ext4 non pulito, controllare il supporto")
+
+
+@contextlib.contextmanager
+def repository():
+    t7 = inspection()
+    try:
+        cfg = t7.config()
+        resolve_disk(cfg)
+        check_key()
+        # The recovery host need not have the service or its lock files yet.
+        for lock in t7.LOCKS:
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            except FileExistsError:
+                pass
+        with t7.locked():
+            os.unshare(os.CLONE_NEWNS)
+            t7.output("/usr/bin/mount", "-i", "-n", "--make-rprivate", "/")
+            identifier = t7.identity(cfg)
+            dev = identifier[0]
+            t7.unmounted(dev)
+            t7.check_superblock(cfg)
+            check_ext4(cfg["T7_PART_BY_ID"])
+            require(t7.identity(cfg) == identifier and dev != Path("/").stat().st_dev,
+                    "identità T7 cambiata")
+            # No recursive cleanup of a potentially mounted directory.
+            volume = Path(tempfile.mkdtemp(prefix="t7-recover-", dir="/run"))
+            try:
+                with t7.mounted(volume, "-t", "ext4", "-o", "rw,nodev,nosuid,noexec,noatime",
+                                cfg["T7_PART_BY_ID"]):
+                    require(volume.stat().st_dev == dev and t7.identity(cfg) == identifier
+                            and not os.statvfs(volume).f_flag & os.ST_RDONLY,
+                            "mount T7 inatteso o non disponibile per i lock")
+                    repo = volume / "restic-fedora"
+                    t7.require_repo(repo, dev)
+                    yield Restic(repo, KEY)
+                    require(t7.identity(cfg) == identifier, "identità T7 cambiata")
+            finally:
+                if not volume.is_mount():
+                    volume.rmdir()
+            t7.unmounted(dev)
+            require(t7.identity(cfg) == identifier, "verificare il collegamento T7")
+    except t7.Refused as error:
+        raise Stop("controllo T7 non superato · " + error.args[0]) from None
+
+
+class Restic:
+    def __init__(self, path, key):
+        self.path = path
+        self.argv = ["/usr/bin/restic", "--repo", str(path), "--password-file", str(key),
+                     "--no-cache", "--json"]
+
+    @staticmethod
+    def check(code):
+        if code == 11:
+            raise Stop("repository occupato, nessuno sblocco eseguito")
+        if code == 12:
+            raise Stop("accesso Restic rifiutato")
+        require(code == 0, f"Restic terminato con codice {code}")
+
+    def query(self, *args):
+        process = subprocess.run([*self.argv, *args], env=ENV, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.check(process.returncode)
+        return json.loads(process.stdout)
+
+    def snapshots(self):
+        results = []
+        for row in self.query("snapshots", "--tag", "fedora-system"):
+            if "fedora-system" not in row.get("tags", []) or not {
+                    "/home", "/etc", "/var/lib"}.issubset(row["paths"]):
+                continue
+            require(re.fullmatch("[0-9a-f]{64}", row["id"]), "ID snapshot non valido")
+            results.append({"id": row["id"], "time": datetime.datetime.fromisoformat(
+                row["time"]).astimezone().isoformat(timespec="seconds")})
+        require(results, "nessuno snapshot di sistema compatibile")
+        return sorted(results, key=lambda x: x["time"], reverse=True)
+
+    def select(self, prefix):
+        require(re.fullmatch("[0-9a-f]{8,64}", prefix), "indicare un ID esplicito di 8–64 cifre esadecimali")
+        found = [s for s in self.snapshots() if s["id"].startswith(prefix)]
+        require(len(found) == 1, "snapshot assente o ID ambiguo")
+        snap = found[0]
+        print("Snapshot", snap["id"][:12], snap["time"], flush=True)
+        stats = self.query("stats", "--mode", "restore-size", snap["id"])
+        size, count = stats["total_size"], stats["total_file_count"]
+        require(stats["snapshots_count"] == 1 and type(size) is int and size > 0
+                and type(count) is int and count > 0, "dimensionamento Restic non valido")
+        print(f"Da recuperare {size / 2**30:.2f} GiB · {count} elementi", flush=True)
+        return dict(snap, size=size, count=count)
+
+    def restore(self, snap, target):
+        args = [*self.argv, "restore", snap["id"], "--target", str(target), "--verify", "--sparse"]
+        previous = -5
+        errors = False
+        summary = False
+        with subprocess.Popen(args, env=ENV, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                for line in process.stdout:
+                    row = json.loads(line)
+                    kind = row.get("message_type")
+                    if kind == "status" and row.get("total_bytes", 0) > 0:
+                        percent = int(100 * row.get("bytes_restored", 0) / row["total_bytes"])
+                        if previous + 5 <= percent <= 100:
+                            print(f"Copia Restic {percent}%", flush=True)
+                            previous = percent
+                    if kind in ("error", "exit_error"):
+                        errors = True
+                    if kind == "summary":
+                        summary = True
+                self.check(process.wait())
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                raise
+        require(summary and not errors, "ripristino incompleto")
+
+
+def capacity(path, snap, *, resume=False):
+    fs = os.statvfs(path)
+    available = fs.f_frsize * fs.f_bavail
+    needed, inodes = snap["size"], snap["count"]
+    if resume:
+        # Credit only blocks and inodes already in this private, pinned staging area.
+        needed = max(0, needed - int(command("du", "-sx", "-B1", str(path)).split()[0]))
+        inodes = max(0, inodes - int(command("du", "-sx", "--inodes", str(path)).split()[0]))
+    require(available >= needed + max(64 * 1024**2, snap["size"] // 20),
+            "spazio insufficiente per copia e margine")
+    if fs.f_files:
+        require(fs.f_favail >= inodes + 16, "inode insufficienti")
+
+
+def check_storage(path, repo):
+    require(path.stat().st_dev != repo.stat().st_dev, "destinazione sul T7")
+    source = command("findmnt", "-nver", "-o", "SOURCE", "-T", str(path)).strip()
+    require(source.startswith("/dev/") and "crypt" in command(
+        "lsblk", "-snro", "TYPE", "--", source).split(), "usare una destinazione cifrata LUKS")
+
+
+def stage(restic, snap, work, resume):
+    parent = plain(work.parent, directory=True)
+    recovery.protected_directory(parent)
+    require(work.is_absolute() and ".." not in work.parts and work != Path("/")
+            and not work.is_relative_to("/mnt/T7_BACKUP"), "destinazione non consentita")
+    check_storage(parent, restic.path)
+    if not resume:
+        require(not os.path.lexists(work), "la destinazione deve essere nuova")
+        capacity(parent, snap)
+        work.mkdir(mode=0o700)
+    with recovery.locked_work(work):
+        marker = work / "snapshot.json"
+        files = work / "files"
+        if resume:
+            saved = json.loads(read(marker))
+            require(saved == dict(snap, verified=False), "ripresa non compatibile con lo snapshot")
+            plain(files, directory=True)
+            require(not files.is_mount() and work.stat().st_dev == parent.stat().st_dev,
+                    "destinazione della ripresa cambiata")
+            capacity(files, snap, resume=True)
+        else:
+            files.mkdir(mode=0o700)
+            save(marker, dict(snap, verified=False))
+        restic.restore(snap, files)
+        save(marker, dict(snap, verified=True))
+        print("Restic · file recuperati e verificati", flush=True)
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    sub = cli.add_subparsers(dest="action", required=True)
+    for name, help_text in (
+            ("list", "elenca date e ID delle copie Fedora sul T7"),
+            ("size", "calcola spazio e numero di file dello snapshot"),
+            ("stage", "ripristina e verifica l'intera copia in una directory privata nuova"),
+            ("review", "ricontrolla inventario e database locali senza il T7"),
+            ("files", "prepara il trasferimento su una nuova Fedora spenta"),
+            ("software", "confronta RPM, Flatpak e servizi sulla nuova Fedora avviata")):
+        cmd = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        if name in ("size", "stage"):
+            cmd.add_argument("snapshot", help="ID esplicito, minimo 8 cifre esadecimali")
+        if name not in ("list", "size"):
+            cmd.add_argument("work", type=Path, help="directory privata assoluta su volume cifrato")
+        if name == "stage":
+            cmd.add_argument("--resume", action="store_true", help="riprendi una copia interrotta")
+        if name == "files":
+            cmd.add_argument("target", type=Path, help="mount assoluto della nuova Fedora")
+            cmd.add_argument("--standard", action="store_true", help="home, dati locali e DB monitor")
+            cmd.add_argument("--home", action="append", default=[], metavar="UTENTE")
+            cmd.add_argument("--local", action="store_true", help="/usr/local, /opt, /srv, /var/www")
+            cmd.add_argument("--monitor", action="store_true", help="copia SQLite convalidata")
+            cmd.add_argument("--data", action="append", default=[], metavar="APP",
+                             help="singola sottodirectory applicativa di /var/lib")
+            cmd.add_argument("--unit", action="append", default=[], metavar="UNITÀ",
+                             help="file in /etc/systemd/system, senza abilitazione o avvio")
+        if name == "software":
+            cmd.add_argument("--all-rpm", action="store_true", help="includi anche le dipendenze mancanti")
+        if name in ("files", "software"):
+            cmd.add_argument("--apply", action="store_true", help="applica la selezione dopo l'anteprima")
+    return cli
+
+
+def main(args):
+    require(os.geteuid() == 0, "eseguire da amministratore nell'ambiente di recupero")
+    os.umask(0o077)
+    if args.action in ("list", "size", "stage"):
+        with repository() as restic:
+            if args.action == "list":
+                for snapshot in restic.snapshots():
+                    print(snapshot["id"][:12], snapshot["time"])
+            else:
+                snap = restic.select(args.snapshot)
+                if args.action == "stage":
+                    stage(restic, snap, args.work, args.resume)
+        print("T7 smontato e identità ricontrollata", flush=True)
+        if args.action != "stage":
+            return
+    with recovery.locked_work(args.work):
+        plan = recovery.review(args.work)
+        if args.action == "files":
+            recovery.files(args.work, plan, args)
+        if args.action == "software":
+            recovery.software(args.work, plan, args)
+
+
+if __name__ == "__main__":
+    options = parser().parse_args()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main(options)
+    except Stop as exc:
+        print("STOP ·", exc, file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        print("Interrotto · verificare mount e stato prima di riprendere", file=sys.stderr)
+        sys.exit(130)
+    except subprocess.CalledProcessError as exc:
+        print("STOP ·", Path(exc.cmd[0]).name, "uscita", exc.returncode, file=sys.stderr)
+        sys.exit(2)
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+        print("STOP ·", type(exc).__name__, "· controllare prerequisiti e copie private", file=sys.stderr)
+        sys.exit(2)
