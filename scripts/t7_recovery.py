@@ -127,6 +127,9 @@ def packages(text):
     result = set()
     invalid = 0
     for line in text.splitlines():
+        # RPM 6 includes key records with no CPU architecture in -qa.
+        if re.fullmatch(r"gpg-pubkey-[0-9a-f]+-[0-9a-f]+\.\(none\)", line):
+            continue
         if match := RPM.fullmatch(line.strip()):
             result.add(".".join(match.groups()))
         elif line.strip():
@@ -159,6 +162,28 @@ def units(text):
     return sorted(enabled)
 
 
+def desktop_inventory(root, users):
+    """Report startup files to review before logging in. Never follow a link."""
+    startup = {}
+    for user in users:
+        paths = []
+        home = root / "home" / user
+        for folder in (".config/autostart", ".config/systemd/user"):
+            path = home / folder
+            try:
+                plain(path, directory=True)
+            except FileNotFoundError:
+                continue
+            except Stop:
+                paths.append(folder + " (verificare collegamento)")
+                continue
+            for entry in path.iterdir():
+                if entry.name.endswith((".desktop", ".wants", ".requires")):
+                    paths.append(str(entry.relative_to(home)))
+        startup[user] = sorted(paths)
+    return startup
+
+
 def inventory(root):
     manifest = plain(root / MANIFEST, directory=True)
     all_rpm, bad_all = packages(read(manifest / "rpm-all.txt"))
@@ -183,6 +208,7 @@ def inventory(root):
     # Values from files remain in the private work area. Never emit path names.
     result["etc_review"] = sorted(p.name for p in plain(root / "etc", directory=True).iterdir())
     result["var_lib_review"] = sorted(p.name for p in (root / "var/lib").iterdir())
+    result["login_review"] = desktop_inventory(root, result["accounts"])
     return result
 
 
@@ -192,32 +218,82 @@ def review(work):
             "manca un ripristino Restic verificato")
     root = plain(work / "files", directory=True)
     plan = inventory(root)
-    plan.update(snapshot=state["id"], monitor_rows=database(root))
+    plan.update(snapshot=state["id"], monitor_rows=None, monitor_error=False)
+    try:
+        plan["monitor_rows"] = database(root)
+    except (sqlite3.Error, OSError, Stop):
+        plan["monitor_error"] = True
     save(work / "piano.json", plan)
     print(f"Fedora {plan['fedora']} · home {len(plan['accounts'])} · "
           f"RPM richiesti {len(plan['rpm_requested'])} · Flatpak "
           f"{len(plan['flatpak-system']) + len(plan['flatpak-user'])} · "
           f"unità abilitate {len(plan['systemd'])} · "
           f"righe inventario da rivedere {sum(plan['unparsed'].values())}", flush=True)
-    if plan["monitor_rows"] is None:
+    if plan["monitor_error"]:
+        print("Monitor · convalida non riuscita, usare solo le selezioni indipendenti")
+    elif plan["monitor_rows"] is None:
         print("Monitor · copia SQLite assente, nessuna sostituzione")
     else:
         print(f"Monitor · integrità e chiavi esterne OK · {plan['monitor_rows']} misure")
     return plan
 
 
-def new_system(root, target, plan):
+def nodes(device):
+    yield device
+    for child in device.get("children", []):
+        yield from nodes(child)
+
+
+def internal_drive(disks):
+    require(len(disks) == 1 and disks[0].get("tran") == "nvme"
+            and disks[0].get("rm") is False, "disco NVMe interno non identificato univocamente")
+    values = tuple((disks[0].get(k) or "").strip().casefold() for k in ("serial", "wwn"))
+    require(all(v not in ("unknown", "none", "n/a") and len(v) >= 5
+                and re.search("[1-9a-z]", v.removeprefix("0x")) for v in values),
+            "identità fisica incompleta")
+    return values
+
+
+def archived_drive(root):
+    # Clonezilla preserves filesystem UUIDs. Use the archived physical ancestors,
+    # never the clone's logical identifiers or an archived kernel device name.
+    devices = json.loads(read(root / MANIFEST / "lsblk.json"))["blockdevices"]
+    return internal_drive([disk for disk in devices if disk.get("type") == "disk"
+                           and any(isinstance(n.get("mountpoints"), list)
+                                   and "/" in n["mountpoints"] for n in nodes(disk))])
+
+
+def drive_at(path):
+    source = command("findmnt", "-nver", "-o", "SOURCE", "-T", str(path)).strip()
+    require(source.startswith("/dev/") and "\n" not in source, "sorgente del mount incerta")
+    devices = json.loads(command("lsblk", "--json", "--inverse", "--tree", "-o",
+                                 "NAME,TYPE,TRAN,SERIAL,WWN,RM", "--", source))["blockdevices"]
+    return internal_drive([n for d in devices for n in nodes(d) if n.get("type") == "disk"])
+
+
+def new_system(root, target, plan, after_image=False):
     old_id = read(root / "etc/machine-id").strip()
     new_id = read(target / "etc/machine-id").strip()
-    require(all(re.fullmatch("[0-9a-f]{32}", value) for value in (old_id, new_id))
-            and old_id != new_id, "macchina originale o identità della nuova installazione incerta")
+    require(all(re.fullmatch("[0-9a-f]{32}", value) for value in (old_id, new_id)),
+            "identità della nuova installazione incerta")
     require(release(target / "usr/lib/os-release") == plan["fedora"],
             "versione Fedora diversa dallo snapshot")
+    if not after_image:
+        require(old_id != new_id, "stessa identità, operazione rifiutata sul sistema originale")
+        return None
+    require(old_id == new_id, "immagine di una macchina differente")
+    old_drive, replacement = archived_drive(root), drive_at(target)
+    require(all(old != new for old, new in zip(old_drive, replacement)),
+            "disco originale o identità non distinta")
+    return replacement
 
 
 def selected(root, target, plan, args):
     """Fixed trees only. No raw /etc, boot, passwd, RPM DB or device rules."""
     trees = {}
+    require(not (args.standard and args.home), "scegliere --standard oppure le singole home")
+    require(not (args.standard and plan["monitor_error"]),
+            "database non valido, selezionare separatamente gli altri componenti")
     if args.standard or args.home:
         users = accounts(target)
         chosen = list(plan["accounts"]) if args.standard else args.home
@@ -319,7 +395,7 @@ def promote(source, dest, snap):
     vault = dest.parent / (".t7-" + snap[:12] + "-" + dest.name)
     old, new = vault / "originale", vault / "nuovo"
     if os.path.lexists(vault):
-        plain(vault, directory=True)
+        private(vault)
         if (not os.path.lexists(new) and dest.exists()
                 and transfer(source, dest, verify=True)):
             return "già verificato"
@@ -352,15 +428,23 @@ def files(work, plan, args):
     root = work / "files"
     mounts = mountpoints()
     offline_target(work, target, mounts)
-    new_system(root, target, plan)
+    replacement = new_system(root, target, plan, args.after_image)
     trees = selected(root, target, plan, args)
     require(not any(work.is_relative_to(target / rel) or (target / rel).is_relative_to(work)
                     for rel in trees), "sovrapposizione con la copia privata")
     preflight(root, target, trees, mounts)
+    if replacement:
+        for parent in {(target / rel).parent for rel in trees}:
+            require(drive_at(parent if parent.exists() else parent.parent) == replacement,
+                    "un componente si trova fuori dal disco sostitutivo")
+    # Report changes without showing configuration contents or following links.
+    changed = command("rsync", "-nriclpogx", "--numeric-ids", "--out-format=%n",
+                      "--", str(root / "etc") + "/", str(target / "etc") + "/").splitlines()
+    save(work / "configurazioni.json", changed)
     report = {str(rel): {"esistente": os.path.lexists(target / rel), "stato": "previsto"} for rel in trees}
     save(work / "trasferimento.json", report)
     print(f"Alberi o file selezionati {len(report)} · già presenti "
-          f"{sum(x['esistente'] for x in report.values())}", flush=True)
+          f"{sum(x['esistente'] for x in report.values())} · differenze in /etc {len(changed)}", flush=True)
     if not args.apply:
         print("Anteprima · consultare trasferimento.json prima di --apply")
         return
@@ -398,9 +482,13 @@ def software_status(plan, all_rpm, user):
         status[key] = []
         if not plan[key]:
             continue
-        installed_refs = {s.removeprefix("app/") for s in flatpak_command(
-            scope, user, "list", "--app", "--columns=ref").splitlines()}
-        remotes = set(flatpak_command(scope, user, "remotes", "--columns=name").splitlines())
+        try:
+            installed_refs = {s.removeprefix("app/") for s in flatpak_command(
+                scope, user, "list", "--app", "--columns=ref").splitlines()}
+            remotes = set(flatpak_command(scope, user, "remotes", "--columns=name").splitlines())
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            installed_refs, remotes = set(), set()
+            status[key + "-error"] = "installazione o inventario non disponibile"
         for remote, ref in plan[key]:
             if ref.removeprefix("app/") not in installed_refs:
                 status[key].append({"remote": remote, "ref": ref, "configured": remote in remotes})
@@ -409,7 +497,7 @@ def software_status(plan, all_rpm, user):
 
 def software(work, plan, args):
     target = Path("/")
-    new_system(work / "files", target, plan)
+    replacement = new_system(work / "files", target, plan, args.after_image)
     user = None
     if plan["flatpak-user"]:
         # Bind the user inventory to the account that capture_manifest uses.
@@ -417,18 +505,25 @@ def software(work, plan, args):
         user, = re.findall(r"runuser -u (" + ACCOUNT + r") -- flatpak list --user ", producer)
         require(user in plan["accounts"] and accounts(target).get(user) == plan["accounts"][user],
                 "ricreare prima l'account Flatpak con UID e GID corretti")
+        if replacement:
+            require(drive_at(plain(target / "home" / user, directory=True)) == replacement,
+                    "home esterna al disco sostitutivo")
     status = software_status(plan, args.all_rpm, user)
     save(work / "software.json", status)
     failures = 0
     if args.apply:
         if status["rpm"]:
+            print(f"Installazione di {len(status['rpm'])} RPM richiesti", flush=True)
             try:
                 command("dnf5", "--assumeyes", "--setopt=*.gpgcheck=1", "install",
                         "--skip-unavailable", "--no-allow-downgrade", "--", *status["rpm"],
                         capture=False)
             except subprocess.CalledProcessError:
                 failures += 1
+            status = software_status(plan, args.all_rpm, user)
         for scope in ("system", "user"):
+            if status["flatpak-" + scope]:
+                print(f"Verifica e installazione Flatpak · {scope}", flush=True)
             for app in status["flatpak-" + scope]:
                 if app["configured"]:
                     try:

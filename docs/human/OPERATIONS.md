@@ -197,6 +197,10 @@ dopo l'esercitazione.
 
 ## Disaster recovery Fedora
 
+Per il recupero dell'intero ambiente usare il [kit guidato](RECOVERY.md).
+La procedura seguente resta disponibile per un recupero puntuale o manuale.
+Il kit usa un mount privato temporaneo e i normali lock Restic.
+
 1. Da un secondo computer recuperare questo runbook e la credenziale Restic
    tramite un accesso autorizzato a `FEDORA_T7_BACKUP_PASSWORD` in 1Password.
    Recuperare il campo `PASSWORD_BASE64` con il lettore autorizzato descritto nel

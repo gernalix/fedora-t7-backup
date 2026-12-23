@@ -8,12 +8,14 @@ expect_no_matches() {
     [[ $code == 1 ]]
 }
 
+bash -n "$ROOT/scripts/make-recovery-kit"
 bash -n "$ROOT/scripts/t7-restic-backup" "$ROOT/scripts/t7-restic-lifecycle" \
     "$ROOT/scripts/t7-restic-reminder" "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" \
     "$ROOT/scripts/register-incident.sh" "$ROOT/scripts/t7-udev-verify" "$ROOT/tests/simulate-absent.sh"
 PYTHONPYCACHEPREFIX=/tmp/activity-684219-pycache python3 -m py_compile \
     "$ROOT/scripts/t7-restic-metrics" "$ROOT/scripts/t7-restic-notify" "$ROOT/tests/test_behavior.py" \
-    "$ROOT/scripts/t7-restic-inspect" "$ROOT/scripts/t7-dashboard" "$ROOT/scripts/t7-inspection-setup"
+    "$ROOT/scripts/t7-restic-inspect" "$ROOT/scripts/t7-dashboard" "$ROOT/scripts/t7-inspection-setup" \
+    "$ROOT/scripts/t7-recover" "$ROOT/scripts/t7_recovery.py" "$ROOT/tests/test_recovery.py"
 # The installed preparer is root-only. Check its exact command separately,
 # then use an inert executable for unprivileged unit syntax verification.
 unit_fixture=$(mktemp -d)

@@ -1,0 +1,63 @@
+#!/usr/bin/bash
+# Build from committed, allowlisted files only. Nothing from the host or T7.
+set -euo pipefail
+umask 077
+if [[ $# -lt 1 || $# -gt 2 || ! -d $1 ]]; then
+    echo 'Uso: scripts/make-recovery-kit DIRECTORY_OUTPUT [DIRECTORY_DOWNLOAD_VERIFICATI]' >&2
+    exit 2
+fi
+out=$(realpath -e -- "$1")
+cache=
+if [[ $# -eq 2 ]]; then
+    cache=$(realpath -e -- "$2")
+    [[ -d $cache ]]
+fi
+cd "$(dirname "$0")/.."
+commit=$(git rev-parse --verify HEAD)
+stamp=$(git show -s --format=%ct "$commit")
+name="Fedora-Recovery-x86_64-${commit:0:12}.tar.gz"
+[[ ! -e $out/$name && ! -L $out/$name && ! -e $out/$name.sha256 && ! -L $out/$name.sha256 ]] ||
+    { echo "Archivio o impronta già presente" >&2; exit 2; }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+kit="$tmp/fedora-recovery"
+mkdir -p "$kit/bin"
+git archive "$commit" -- scripts/t7-recover scripts/t7_recovery.py \
+    scripts/t7-restic-backup scripts/t7-restic-inspect \
+    docs/human/RECOVERY.md docs/human/OPERATIONS.md | tar -xf - -C "$kit"
+printf '%s\n' "$commit" > "$kit/REVISION"
+ln -s docs/human/RECOVERY.md "$kit/LEGGIMI.md"
+asset=restic_0.20.0_linux_amd64.bz2
+if [[ -n $cache ]]; then
+    cp -- "$cache/$asset" "$cache/LICENSE.restic" "$tmp/"
+else
+    fetch=(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 180)
+    "${fetch[@]}" "https://github.com/restic/restic/releases/download/v0.20.0/$asset" -o "$tmp/$asset"
+    "${fetch[@]}" "https://raw.githubusercontent.com/restic/restic/v0.20.0/LICENSE" -o "$tmp/LICENSE.restic"
+fi
+# Asset digest from SHA256SUMS signed by CF8F18F2844575973F79D4E191A6868BD3F7A907.
+(
+    cd "$tmp"
+    sha256sum --strict -c <<'DIGESTS'
+0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  restic_0.20.0_linux_amd64.bz2
+6f08a01a9fab5b24e139a09f15cc24a73087c7bc09e3bacf099fdf2d767bf897  LICENSE.restic
+DIGESTS
+)
+bzip2 -dc "$tmp/$asset" > "$kit/bin/restic"
+mv "$tmp/LICENSE.restic" "$kit/bin/"
+chmod 700 "$kit" "$kit/bin" "$kit/scripts" "$kit/scripts/t7-recover" "$kit/bin/restic"
+chmod 600 "$kit/scripts/t7-restic-backup" "$kit/scripts/t7-restic-inspect" "$kit/scripts/t7_recovery.py"
+(
+    cd "$kit"
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$tmp/SHA256SUMS"
+    mv "$tmp/SHA256SUMS" .
+)
+tar --sort=name --mtime="@$stamp" --owner=0 --group=0 --numeric-owner \
+    -C "$tmp" -cf - fedora-recovery | gzip -n > "$tmp/$name"
+(
+    cd "$out"
+    set -C
+    cat "$tmp/$name" > "$name"
+    sha256sum "$name" > "$name.sha256"
+    sha256sum --strict -c "$name.sha256"
+)

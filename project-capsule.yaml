@@ -31,6 +31,8 @@ architecture:
   entrypoints:
   - scripts/t7-restic-lifecycle
   - scripts/t7-restic-backup
+  - scripts/t7-recover
+  - scripts/make-recovery-kit
   - scripts/install.sh
   important_paths:
   - scripts
@@ -43,6 +45,11 @@ architecture:
   - config/t7-usb-storage.conf
   - config/t7-usb-storage-tmpfiles.conf
 dependencies:
+- name: Offline Fedora recovery
+  purpose: >-
+    Python, Restic, util-linux, e2fsprogs, systemd/udev, coreutils and rsync
+    recover and verify a private copy. DNF5 and Flatpak run only on a replacement
+    Fedora installation. The optional portable kit includes a verified Restic binary.
 - name: Restic
   purpose: Encrypted, compressed, deduplicated snapshot repository and restore operations.
 - name: systemd
@@ -241,6 +248,14 @@ validation_hooks:
   safe: true
 change_verification:
 - paths:
+  - .github/workflows/ci.yml
+  - scripts/t7-recover
+  - scripts/t7_recovery.py
+  - scripts/make-recovery-kit
+  - tests/test_recovery.py
+  commands:
+  - test_full
+- paths:
   - scripts/**
   - systemd/**
   - udev/**
@@ -248,6 +263,7 @@ change_verification:
   - tests/**
   - docs/**
   - AGENTS.md
+  - README.md
   - project-capsule.yaml
   commands:
   - test_targeted

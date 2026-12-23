@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import datetime
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -23,6 +24,34 @@ from t7_recovery import ENV, Stop, command, plain, read, require, save
 
 KEY = Path("/run/bitwarden-fedora-t7/restic_password")
 DIM = Path("/usr/local/bin/dim")
+PORTABLE = HERE.parent / "bin/restic"
+# Decompressed linux-amd64 executable from the signed v0.20.0 release.
+RESTIC_SHA256 = "c109579d3a1a4d26094bef5400ac5645fceb1043414c05f51b8fb48272001c72"
+
+
+def executable():
+    if os.path.lexists(PORTABLE):
+        with plain(PORTABLE).open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == RESTIC_SHA256,
+                    "impronta del programma Restic diversa dal kit")
+        return str(PORTABLE)
+    return "/usr/bin/restic"
+
+
+def doctor():
+    require(hasattr(os, "unshare"), "usare Python 3.12 o successivo su Fedora")
+    needed = ("mount", "umount", "findmnt", "lsblk", "blkid", "udevadm",
+              "systemctl", "dumpe2fs", "rsync", "cp", "find", "du")
+    missing = [name for name in needed if not os.access("/usr/bin/" + name, os.X_OK)]
+    require(not missing, "strumenti mancanti · " + ", ".join(missing))
+    restic = executable()
+    require(os.access(restic, os.X_OK), "installare Restic o usare il kit portatile")
+    version = json.loads(command(restic, "version", "--json"))["version"]
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            and tuple(map(int, version.split("."))) >= (0, 20, 0),
+            "usare il kit con Restic 0.20.0 o successivo per le correzioni di restore")
+    print(f"Strumenti di recupero OK · Restic {version}", flush=True)
+    return restic
 
 
 def inspection():
@@ -35,6 +64,14 @@ def inspection():
 
 
 def check_key():
+    if not os.path.lexists(KEY):
+        producer = Path("/usr/local/sbin/op-t7-prepare")
+        if producer.is_file():
+            resolved = producer.resolve(strict=True)
+            recovery.protected_directory(resolved.parent)
+            st = plain(resolved).stat()
+            require(st.st_uid == 0 and not st.st_mode & 0o022, "produttore credenziali non protetto")
+            command(str(producer), capture=False)
     require(KEY.exists(), "preparare la credenziale Restic in RAM come da guida")
     st = plain(KEY).stat()
     recovery.private(KEY.parent)
@@ -61,11 +98,11 @@ def check_ext4(part):
 
 @contextlib.contextmanager
 def repository():
+    binary = doctor()
     t7 = inspection()
     try:
         cfg = t7.config()
         resolve_disk(cfg)
-        check_key()
         # The recovery host need not have the service or its lock files yet.
         for lock in t7.LOCKS:
             try:
@@ -80,6 +117,7 @@ def repository():
             t7.unmounted(dev)
             t7.check_superblock(cfg)
             check_ext4(cfg["T7_PART_BY_ID"])
+            check_key()
             require(t7.identity(cfg) == identifier and dev != Path("/").stat().st_dev,
                     "identità T7 cambiata")
             # No recursive cleanup of a potentially mounted directory.
@@ -92,7 +130,7 @@ def repository():
                             "mount T7 inatteso o non disponibile per i lock")
                     repo = volume / "restic-fedora"
                     t7.require_repo(repo, dev)
-                    yield Restic(repo, KEY)
+                    yield Restic(repo, KEY, binary)
                     require(t7.identity(cfg) == identifier, "identità T7 cambiata")
             finally:
                 if not volume.is_mount():
@@ -104,9 +142,9 @@ def repository():
 
 
 class Restic:
-    def __init__(self, path, key):
+    def __init__(self, path, key, binary="/usr/bin/restic"):
         self.path = path
-        self.argv = ["/usr/bin/restic", "--repo", str(path), "--password-file", str(key),
+        self.argv = [binary, "--repo", str(path), "--password-file", str(key),
                      "--no-cache", "--json"]
 
     @staticmethod
@@ -130,8 +168,10 @@ class Restic:
                     "/home", "/etc", "/var/lib"}.issubset(row["paths"]):
                 continue
             require(re.fullmatch("[0-9a-f]{64}", row["id"]), "ID snapshot non valido")
-            results.append({"id": row["id"], "time": datetime.datetime.fromisoformat(
-                row["time"]).astimezone().isoformat(timespec="seconds")})
+            saved = datetime.datetime.fromisoformat(row["time"])
+            require(saved.tzinfo is not None, "data dello snapshot senza fuso orario")
+            results.append({"id": row["id"], "time": saved.astimezone(
+                datetime.timezone.utc).isoformat(timespec="seconds")})
         require(results, "nessuno snapshot di sistema compatibile")
         return sorted(results, key=lambda x: x["time"], reverse=True)
 
@@ -229,6 +269,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = cli.add_subparsers(dest="action", required=True)
     for name, help_text in (
+            ("doctor", "controlla gli strumenti senza accesso a dischi esterni o credenziali"),
             ("list", "elenca date e ID delle copie Fedora sul T7"),
             ("size", "calcola spazio e numero di file dello snapshot"),
             ("stage", "ripristina e verifica l'intera copia in una directory privata nuova"),
@@ -238,7 +279,7 @@ def parser():
         cmd = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
         if name in ("size", "stage"):
             cmd.add_argument("snapshot", help="ID esplicito, minimo 8 cifre esadecimali")
-        if name not in ("list", "size"):
+        if name not in ("doctor", "list", "size"):
             cmd.add_argument("work", type=Path, help="directory privata assoluta su volume cifrato")
         if name == "stage":
             cmd.add_argument("--resume", action="store_true", help="riprendi una copia interrotta")
@@ -255,13 +296,21 @@ def parser():
         if name == "software":
             cmd.add_argument("--all-rpm", action="store_true", help="includi anche le dipendenze mancanti")
         if name in ("files", "software"):
+            cmd.add_argument("--after-image", action="store_true",
+                             help="dopo Clonezilla su un NVMe diverso, verifica le identità fisiche")
             cmd.add_argument("--apply", action="store_true", help="applica la selezione dopo l'anteprima")
     return cli
 
 
 def main(args):
+    if args.action == "doctor":
+        doctor()
+        return
     require(os.geteuid() == 0, "eseguire da amministratore nell'ambiente di recupero")
     os.umask(0o077)
+    recovery.protected_directory(HERE)
+    if os.path.lexists(PORTABLE):
+        recovery.protected_directory(PORTABLE.parent)
     if args.action in ("list", "size", "stage"):
         with repository() as restic:
             if args.action == "list":
@@ -280,6 +329,8 @@ def main(args):
             recovery.files(args.work, plan, args)
         if args.action == "software":
             recovery.software(args.work, plan, args)
+        if args.action in ("stage", "review"):
+            require(not plan["monitor_error"], "database escluso, gli altri dati sono disponibili")
 
 
 if __name__ == "__main__":
@@ -296,6 +347,7 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as exc:
         print("STOP ·", Path(exc.cmd[0]).name, "uscita", exc.returncode, file=sys.stderr)
         sys.exit(2)
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError,
+            KeyError, AttributeError, RecursionError) as exc:
         print("STOP ·", type(exc).__name__, "· controllare prerequisiti e copie private", file=sys.stderr)
         sys.exit(2)

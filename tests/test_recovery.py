@@ -100,6 +100,7 @@ class Tests(unittest.TestCase):
         self.assertNotIn("PRIVATE-CONTENT", (self.work / "piano.json").read_text())
         self.assertEqual((self.work / "piano.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual(R.packages("--danger-1-2.noarch\n/path-2-3.noarch\nfoo;sh-1-2.i686"), (set(), 3))
+        self.assertEqual(R.packages("gpg-pubkey-01234567-12457abc.(none)\n"), (set(), 0))
         self.assertEqual(R.flatpaks("org.ex.App\tbeta\tx86_64\t\t-source\n"
                                     "not a valid app\n"), ([], 2))
         self.assertEqual(R.units("--now enabled\n../a.service enabled\n"), [])
@@ -219,12 +220,89 @@ class Tests(unittest.TestCase):
             APP["check_storage"](self.base, other)
         fake = Mock()
         fake.Refused = t7.Refused
-        with patch.dict(APP, inspection=lambda: fake, resolve_disk=Mock(side_effect=Stop("DIM"))):
+        with patch.dict(APP, doctor=Mock(), inspection=lambda: fake,
+                        resolve_disk=Mock(side_effect=Stop("DIM"))):
             with self.assertRaises(Stop), APP["repository"]():
                 self.fail("no repository before identity")
         fake.locked.assert_not_called()
         fake.mounted.assert_not_called()
 
+    def test_pinned_binary_and_credential_protection(self):
+        fake = self.base / "restic"
+        fake.write_text("untrusted")
+        with patch.dict(APP, PORTABLE=fake, command=Mock()):
+            with self.assertRaisesRegex(Stop, "impronta"):
+                APP["executable"]()
+            APP["command"].assert_not_called()
+        with temporary_owner(), patch.dict(APP, KEY=fake, command=Mock()):
+            fake.chmod(0o644)
+            with self.assertRaisesRegex(Stop, "credenziale"):
+                APP["check_key"]()
+            APP["command"].assert_not_called()
+        with patch.dict(APP, PORTABLE=self.base / "absent", command=Mock(
+                return_value='{"version":"0.19.1"}')), patch("os.access", return_value=True), \
+                patch("os.unshare", create=True):
+            with self.assertRaisesRegex(Stop, "0.20.0"):
+                APP["doctor"]()
+
+    def test_damaged_monitor_does_not_block_independent_data(self):
+        self.prepare()
+        put(self.root / R.DATABASE, "broken")
+        put(self.root / "home/demo/.config/autostart/fixture.desktop", "inert")
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan = R.review(self.work)
+        self.assertTrue(plan["monitor_error"])
+        self.assertEqual(plan["login_review"]["demo"], [".config/autostart/fixture.desktop"])
+        for flag in ("--monitor", "--standard"):
+            args = self.cli.parse_args(["files", str(self.work), str(self.target), flag])
+            with self.assertRaises(Stop):
+                R.selected(self.root, self.target, plan, args)
+        args = self.cli.parse_args(["files", str(self.work), str(self.target), "--local"])
+        self.assertEqual(R.selected(self.root, self.target, plan, args),
+                         {Path("usr/local"): Path("usr/local")})
+
+    def test_no_live_or_overlapping_target(self):
+        with temporary_owner():
+            with self.assertRaises(Stop):
+                R.offline_target(self.work, Path("/"), {Path("/")})
+            self.target.mkdir()
+            with self.assertRaises(Stop):
+                R.offline_target(self.work, self.target, set())
+            with self.assertRaises(Stop):
+                R.offline_target(self.base, self.target, {self.target})
+
+    def test_cloned_machine_needs_explicit_mode_and_distinct_hardware(self):
+        plan = self.prepare()
+        disk = {"type": "disk", "serial": "SOURCE-01", "wwn": "eui.001122", "tran": "nvme",
+                "rm": False, "children": [{"type": "crypt", "mountpoints": ["/home", "/"]}]}
+        layout = self.root / R.MANIFEST / "lsblk.json"
+        R.save(layout, {"blockdevices": [disk]})
+        with self.assertRaises(Stop):
+            R.new_system(self.root, self.target, plan, True)
+        put(self.target / "etc/machine-id", "a" * 32)
+        with self.assertRaises(Stop):
+            R.new_system(self.root, self.target, plan)
+        for candidate in (disk, dict(disk, serial="NEWER-02"), dict(disk, wwn="eui.334455"),
+                          dict(disk, tran="usb"), dict(disk, wwn=None), dict(disk, rm=True)):
+            with patch.object(R, "command", side_effect=["/dev/fixture", json.dumps({
+                    "blockdevices": [{"type": "crypt", "children": [candidate]}]})]):
+                with self.assertRaises(Stop):
+                    R.new_system(self.root, self.target, plan, True)
+        with patch.object(R, "drive_at", return_value=("other-02", "eui.445566")):
+            self.assertEqual(R.new_system(self.root, self.target, plan, True),
+                             ("other-02", "eui.445566"))
+            R.save(layout, {"blockdevices": [disk, disk]})
+            with self.assertRaises(Stop):
+                R.new_system(self.root, self.target, plan, True)
+        R.save(layout, {"blockdevices": [disk]})
+        args = self.cli.parse_args(["files", str(self.work), str(self.target), "--after-image",
+                                    "--local", "--apply"])
+        with patch.object(R, "mountpoints", return_value={self.target}), \
+                patch.object(R, "offline_target"), patch.object(R, "live_directory", return_value=False), \
+                patch.object(R, "drive_at", side_effect=[("new", "new"), ("other", "other")]), \
+                self.assertRaises(Stop):
+            R.files(self.work, plan, args)
+        self.assertFalse((self.target / ".autorelabel").exists())
 
     def test_preview_software_missing_repos_and_readback(self):
         plan = self.prepare()
@@ -296,7 +374,6 @@ class Tests(unittest.TestCase):
         env.Refused = Stop
         env.config.return_value = {"T7_PART_BY_ID": "by-id"}
         env.LOCKS = [self.base / name for name in ("connect", "backup")]
-        env.identity.return_value = (self.base.stat().st_dev, "1")
         events = []
 
         @contextlib.contextmanager
@@ -329,7 +406,7 @@ class Tests(unittest.TestCase):
             return original(path, *args, **kwargs)
 
         env.identity.return_value = (-1, "1")
-        with patch.dict(APP, inspection=lambda: env, resolve_disk=Mock(), check_key=Mock(),
+        with patch.dict(APP, doctor=Mock(), inspection=lambda: env, resolve_disk=Mock(), check_key=Mock(),
                         check_ext4=Mock()), patch("os.unshare", create=True), \
                 patch.object(os, "CLONE_NEWNS", 0x20000, create=True), \
                 patch("tempfile.mkdtemp", return_value=str(volume)), \
@@ -399,6 +476,7 @@ class Tests(unittest.TestCase):
         saved = self.target / "home" / (".t7-" + snap["id"][:12] + "-demo/originale/notes")
         self.assertEqual(saved.read_text(), "new")
         self.assertTrue((self.target / ".autorelabel").is_file())
+        self.assertIn("fstab", json.loads((self.work / "configurazioni.json").read_text()))
         self.assertEqual((self.target / "etc/machine-id").read_text(), "b" * 32)
         self.assertIn("new-disk", (self.target / "etc/fstab").read_text())
         self.assertFalse((self.target / "boot/old-kernel").exists())
